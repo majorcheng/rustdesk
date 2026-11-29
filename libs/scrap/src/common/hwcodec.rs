@@ -210,6 +210,10 @@ impl EncoderApi for HwRamEncoder {
     fn disable(&self) {
         HwCodecConfig::clear(false, true);
     }
+
+    fn request_key_frame(&mut self) -> bool {
+        self.encoder.request_key_frame()
+    }
 }
 
 impl HwRamEncoder {
