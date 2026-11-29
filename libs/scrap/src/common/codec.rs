@@ -80,6 +80,12 @@ pub trait EncoderApi {
     fn is_hardware(&self) -> bool;
 
     fn disable(&self);
+
+    /// Makes the running encoder emit a key frame soon, keeping it alive. Returns false when
+    /// the encoder cannot; the caller then restarts it instead.
+    fn request_key_frame(&mut self) -> bool {
+        false
+    }
 }
 
 pub struct Encoder {

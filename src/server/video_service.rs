@@ -63,6 +63,7 @@ use std::{
 };
 
 pub const OPTION_REFRESH: &'static str = "refresh";
+pub const OPTION_KEY_FRAME: &'static str = "key-frame";
 
 mod static_refresh;
 
@@ -709,6 +710,10 @@ fn run(vs: VideoService) -> ResultType<()> {
     if sp.is_option_true(OPTION_REFRESH) {
         sp.set_option_bool(OPTION_REFRESH, false);
     }
+    // A new encoder starts with a key frame anyway.
+    if sp.is_option_true(OPTION_KEY_FRAME) {
+        sp.set_option_bool(OPTION_KEY_FRAME, false);
+    }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
 
@@ -757,6 +762,14 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut second_instant,
             &sp.name(),
         )?;
+        let mut key_frame_requested = false;
+        if sp.is_option_true(OPTION_KEY_FRAME) {
+            sp.set_option_bool(OPTION_KEY_FRAME, false);
+            key_frame_requested = encoder.request_key_frame();
+            if !key_frame_requested {
+                sp.set_option_bool(OPTION_REFRESH, true);
+            }
+        }
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from by max_fail_times in handle_one_frame.
@@ -928,6 +941,30 @@ fn run(vs: VideoService) -> ResultType<()> {
                             // super::wayland::clear();
                             // bail!("Wayland capturer none 100 times, try restart capture");
                         }
+                    }
+                }
+                // A static screen gives no new frame to carry the requested key frame. Re-encode
+                // the last one, as a refresh would capture it again; textures leave none to reuse.
+                if key_frame_requested {
+                    if yuv.is_empty() {
+                        sp.set_option_bool(OPTION_REFRESH, true);
+                    } else {
+                        let result = handle_one_frame(
+                            display_idx,
+                            &sp,
+                            EncodeInput::YUV(&yuv),
+                            ms,
+                            &mut encoder,
+                            recorder.clone(),
+                            &mut encode_fail_counter,
+                            &mut first_frame,
+                            &mut encoder_warmed_up,
+                            capture_width,
+                            capture_height,
+                        )?;
+                        static_refresh.on_frame_encoded(&result);
+                        frame_controller.set_send(now, result.send_conn_ids);
+                        send_counter += 1;
                     }
                 }
                 if !encoder.latency_free() && yuv.len() > 0 {

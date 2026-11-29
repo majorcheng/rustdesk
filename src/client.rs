@@ -3518,6 +3518,12 @@ impl LoginConfigHandler {
         }
     }
 
+    pub fn is_key_frame_request_supported(&self) -> bool {
+        self.features
+            .as_ref()
+            .map_or(false, |f| f.request_key_frame)
+    }
+
     /// Create a [`Message`] for refreshing video.
     pub fn refresh() -> Message {
         let mut misc = Misc::new();
@@ -4094,7 +4100,7 @@ pub fn start_video_thread<F, T>(
                                     //
                                     // to-do: fix the error
                                     log::error!("handle video frame error, {}", e);
-                                    session.refresh_video(display as _);
+                                    session.request_key_frame(display as _);
                                 }
                                 _ => {}
                             }

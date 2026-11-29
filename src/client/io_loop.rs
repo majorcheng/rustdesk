@@ -843,6 +843,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 *v.discard_queue.write().unwrap() = true;
                             }
                         }
+                        Some(misc::Union::RequestKeyFrame(display)) => {
+                            if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
+                                *v.discard_queue.write().unwrap() = true;
+                            }
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -1648,7 +1653,7 @@ impl<T: InvokeUiSession> Remote<T> {
             {
                 // Refresh causes client set_display, left frames cause flickering.
                 drop(video_queue);
-                self.handler.refresh_video(*display as _);
+                self.handler.request_key_frame(*display as _);
                 log::info!("Refresh display {} to reduce delay", display);
                 ctl.refresh_times += 1;
                 ctl.last_refresh_instant = Some(Instant::now());
@@ -1722,7 +1727,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         let video_queue = thread.video_queue.read().unwrap();
                         if video_queue.force_push(vf).is_some() {
                             drop(video_queue);
-                            self.handler.refresh_video(display as _);
+                            self.handler.request_key_frame(display as _);
                         } else {
                             thread.video_sender.send(MediaData::VideoQueue).ok();
                         }

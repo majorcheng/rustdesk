@@ -467,6 +467,19 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(LoginConfigHandler::refresh()));
     }
 
+    // Recovers a broken frame chain with a key frame from the running encoder when the peer
+    // can, which is far cheaper than the video service restart `refresh_video` causes.
+    pub fn request_key_frame(&self, display: i32) {
+        if !self.lc.read().unwrap().is_key_frame_request_supported() {
+            return self.refresh_video(display);
+        }
+        let mut misc = Misc::new();
+        misc.set_request_key_frame(display);
+        let mut msg_out = Message::new();
+        msg_out.set_misc(misc);
+        self.send(Data::Message(msg_out));
+    }
+
     pub fn record_screen(&self, start: bool) {
         self.send(Data::RecordScreen(start));
     }

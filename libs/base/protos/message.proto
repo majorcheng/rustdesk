@@ -104,6 +104,9 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
+  // Fork extension: numbers from 1000 keep clear of upstream.
+  // The peer handles `Misc.request_key_frame`.
+  bool request_key_frame = 1001;
 }
 
 message CodecAbility {
@@ -872,6 +875,10 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    // Fork extension: numbers from 1000 keep clear of upstream.
+    // Display index. Asks for a key frame from the running encoder, without restarting the
+    // video service as `refresh_video_display` does. Send only when `Features.request_key_frame`.
+    int32 request_key_frame = 1001;
   }
 }
 

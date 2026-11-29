@@ -54,6 +54,8 @@ pub struct AomEncoder {
     height: usize,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    // Kept until a key frame comes out, so a dropped or failed encode does not lose it.
+    force_key_frame: bool,
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -228,6 +230,7 @@ impl EncoderApi for AomEncoder {
                     height: config.height as _,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_key_frame: false,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -241,6 +244,9 @@ impl EncoderApi for AomEncoder {
             .with_context(|| "Failed to encode")?
         {
             frames.push(Self::create_frame(frame));
+        }
+        if frames.iter().any(|f| f.key) {
+            self.force_key_frame = false;
         }
         if frames.len() > 0 {
             Ok(Self::create_video_frame(frames))
@@ -286,6 +292,11 @@ impl EncoderApi for AomEncoder {
     }
 
     fn disable(&self) {}
+
+    fn request_key_frame(&mut self) -> bool {
+        self.force_key_frame = true;
+        true
+    }
 }
 
 impl AomEncoder {
@@ -311,12 +322,17 @@ impl AomEncoder {
         ));
         let pts = webrtc::kTimeBaseDen / 1000 * ms;
         let duration = webrtc::kTimeBaseDen / 1000;
+        let flags = if self.force_key_frame {
+            AOM_EFLAG_FORCE_KF
+        } else {
+            0
+        };
         call_aom!(aom_codec_encode(
             &mut self.ctx,
             &image,
             pts as _,
             duration as _, // Duration
-            0,             // Flags
+            flags as _,
         ));
 
         Ok(EncodeFrames {
@@ -581,3 +597,38 @@ impl Drop for Image {
 }
 
 unsafe impl Send for aom_codec_ctx_t {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base::message_proto::video_frame;
+
+    fn encode_is_key(encoder: &mut AomEncoder, yuv: &[u8], ms: i64) -> bool {
+        match encoder
+            .encode_to_message(EncodeInput::YUV(yuv), ms)
+            .unwrap()
+            .union
+        {
+            Some(video_frame::Union::Av1s(f)) => f.frames.iter().any(|e| e.key),
+            _ => panic!("not an av1 frame"),
+        }
+    }
+
+    #[test]
+    fn request_key_frame_makes_next_frame_key() {
+        let (w, h) = (64, 64);
+        let cfg = crate::codec::EncoderCfg::AOM(AomEncoderConfig {
+            width: w,
+            height: h,
+            quality: 1.0,
+            keyframe_interval: None,
+        });
+        let mut encoder = AomEncoder::new(cfg, false).unwrap();
+        let yuv = vec![128u8; (w * h * 3 / 2) as usize];
+        assert!(encode_is_key(&mut encoder, &yuv, 0));
+        assert!(!encode_is_key(&mut encoder, &yuv, 33));
+        assert!(encoder.request_key_frame());
+        assert!(encode_is_key(&mut encoder, &yuv, 66));
+        assert!(!encode_is_key(&mut encoder, &yuv, 99));
+    }
+}

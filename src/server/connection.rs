@@ -2133,6 +2133,7 @@ impl Connection {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
+            request_key_frame: true,
             ..Default::default()
         })
         .into();
@@ -3993,6 +3994,11 @@ impl Connection {
                             self.update_auto_disconnect_timer();
                         }
                     }
+                    Some(misc::Union::RequestKeyFrame(display)) => {
+                        if self.should_handle_render_broadcast_message() {
+                            self.request_key_frame(display as usize);
+                        }
+                    }
                     Some(misc::Union::VideoReceived(_)) => {
                         video_service::notify_video_frame_fetched_by_conn_id(
                             self.inner.id,
@@ -4645,6 +4651,16 @@ impl Connection {
             s.read().unwrap().set_video_service_opt(
                 display.map(|d| (self.video_source(), d)),
                 video_service::OPTION_REFRESH,
+                super::service::SERVICE_OPTION_VALUE_TRUE,
+            );
+        });
+    }
+
+    fn request_key_frame(&self, display: usize) {
+        self.server.upgrade().map(|s| {
+            s.read().unwrap().set_video_service_opt(
+                Some((self.video_source(), display)),
+                video_service::OPTION_KEY_FRAME,
                 super::service::SERVICE_OPTION_VALUE_TRUE,
             );
         });
@@ -6210,6 +6226,7 @@ impl Connection {
             | Some(misc::Union::CaptureDisplays(_))
             | Some(misc::Union::RefreshVideo(_))
             | Some(misc::Union::RefreshVideoDisplay(_))
+            | Some(misc::Union::RequestKeyFrame(_))
             | Some(misc::Union::VideoReceived(_))
             | Some(misc::Union::ChatMessage(_))
             | Some(misc::Union::AudioFormat(_))
