@@ -1096,12 +1096,15 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    // Release the next frame only once the transport has taken this one, so it is
+                    // captured fresh instead of waiting in `tx_video` behind a slow send.
+                    let res = conn.stream.send(&value as &Message).await;
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                    if let Err(err) = res {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
