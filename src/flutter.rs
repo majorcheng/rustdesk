@@ -278,6 +278,9 @@ struct RgbaData {
     // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
     valid: bool,
+    // Newest frame that arrived while flutter still held [data].
+    pending: Vec<u8>,
+    has_pending: bool,
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -1208,14 +1211,17 @@ impl InvokeUiSession for FlutterHandler {
 impl FlutterHandler {
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        // If the current rgba is not fetched by flutter, i.e., is valid.
-        // We give up sending a new event to flutter.
+        // If the current rgba is not fetched by flutter, i.e., is valid,
+        // keep the new one as pending instead of sending a new event to flutter.
         let mut rgba_write_lock = self.display_rgbas.write().unwrap();
         if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
             if rgba_data.valid {
+                std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.pending);
+                rgba_data.has_pending = true;
                 return;
             } else {
                 rgba_data.valid = true;
+                rgba_data.has_pending = false;
             }
             // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
@@ -1252,6 +1258,40 @@ impl FlutterHandler {
         //
         // 1. "display 1" will not send the event.
         // 2. "displays 0&1" will not send the event. Because it uses texutre render for now.
+        if !is_sent {
+            if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
+                rgba_data.valid = false;
+            }
+        }
+    }
+
+    // Sends the frame kept by `on_rgba_soft_render` once flutter has released the previous
+    // one. Without it, the last frame before the screen goes static is dropped and the view
+    // stays stale.
+    fn publish_pending_rgba(&self, display: usize) {
+        {
+            let mut rgba_write_lock = self.display_rgbas.write().unwrap();
+            let Some(rgba_data) = rgba_write_lock.get_mut(&display) else {
+                return;
+            };
+            if rgba_data.valid || !rgba_data.has_pending {
+                return;
+            }
+            std::mem::swap::<Vec<u8>>(&mut rgba_data.data, &mut rgba_data.pending);
+            rgba_data.has_pending = false;
+            rgba_data.valid = true;
+        }
+        let mut is_sent = false;
+        let is_multi_sessions = self.is_multi_ui_session();
+        for h in self.session_handlers.read().unwrap().values() {
+            if h.displays.len() > 1 || (is_multi_sessions && !h.displays.contains(&display)) {
+                continue;
+            }
+            if let Some(stream) = &h.event_stream {
+                stream.add(EventToUI::Rgba(display));
+                is_sent = true;
+            }
+        }
         if !is_sent {
             if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
                 rgba_data.valid = false;
@@ -1748,7 +1788,8 @@ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize
 
 pub fn session_next_rgba(session_id: SessionID, display: usize) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
-        return s.ui_handler.next_rgba(display);
+        s.ui_handler.next_rgba(display);
+        s.ui_handler.publish_pending_rgba(display);
     }
 }
 

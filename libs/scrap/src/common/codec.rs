@@ -772,8 +772,8 @@ impl Decoder {
     ) -> ResultType<bool> {
         let mut ret = false;
         for h264 in frames.frames.iter() {
-            for image in decoder.decode(&h264.data)? {
-                // TODO: just process the last frame
+            // Each image overwrites `rgb`, so converting all but the newest is wasted work.
+            if let Some(image) = decoder.decode(&h264.data)?.last() {
                 if image.to_fmt(rgb, i420).is_ok() {
                     ret = true;
                 }
