@@ -168,6 +168,13 @@ impl EncoderApi for VpxEncoder {
                     // https://groups.google.com/a/webmproject.org/g/webm-discuss/c/DJhSrmfQ61M
                     call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 12,));
                 }
+                // Cap a key frame at 3 average frames, as AV1 does, so a refresh does not put a
+                // burst ahead of the following frames on the reliable stream.
+                call_vpx!(vpx_codec_control_(
+                    &mut ctx,
+                    VP8E_SET_MAX_INTRA_BITRATE_PCT as _,
+                    300 as c_uint
+                ));
 
                 Ok(Self {
                     ctx,
