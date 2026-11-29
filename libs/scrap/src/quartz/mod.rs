@@ -10,8 +10,19 @@ mod display;
 pub mod ffi;
 mod frame;
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-lazy_static::lazy_static! {
-    pub static ref ENABLE_RETINA: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
+static ENABLE_RETINA: AtomicBool = AtomicBool::new(true);
+
+/// Whether the capture path should use the Retina backing scale.
+///
+/// `src/server.rs` lowers it to `false` while more than one video service is
+/// running, because the extra resolution costs one full frame of memory
+/// bandwidth per display.
+pub fn enable_retina() -> bool {
+    ENABLE_RETINA.load(Ordering::Relaxed)
+}
+
+pub fn set_enable_retina(enabled: bool) {
+    ENABLE_RETINA.store(enabled, Ordering::Relaxed);
 }

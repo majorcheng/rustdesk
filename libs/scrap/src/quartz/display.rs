@@ -61,32 +61,30 @@ impl Display {
     }
 
     pub fn width(self) -> usize {
-        self.pixel_size().0
+        unsafe { CGDisplayPixelsWide(self.0) }
     }
 
     pub fn height(self) -> usize {
-        self.pixel_size().1
+        unsafe { CGDisplayPixelsHigh(self.0) }
+    }
+
+    /// Capture size, which follows the Retina backing scale only when the caller
+    /// asks for it. `width()`/`height()` stay the physical size the peer reports.
+    pub fn capture_width(self, retina: bool) -> usize {
+        self.capture_size(retina).0
+    }
+
+    pub fn capture_height(self, retina: bool) -> usize {
+        self.capture_size(retina).1
     }
 
     // On Retina displays macOS may render into a framebuffer larger than the panel when the
     // user picks a scaled mode, so cap the size at the panel's own pixel size: the extra
     // pixels cost CPU and bandwidth while showing nothing the user can see.
-    fn pixel_size(self) -> (usize, usize) {
-        let w = unsafe { CGDisplayPixelsWide(self.0) };
-        let h = unsafe { CGDisplayPixelsHigh(self.0) };
-        let s = if *super::ENABLE_RETINA.lock().unwrap() {
-            unsafe { BackingScaleFactor(self.0) as f64 }
-        } else {
-            1.
-        };
-        let (w, h) = if s > 1. {
-            (
-                ((w as f64) * s).round() as usize,
-                ((h as f64) * s).round() as usize,
-            )
-        } else {
-            (w, h)
-        };
+    fn capture_size(self, retina: bool) -> (usize, usize) {
+        let s = self.backing_scale();
+        let w = scale_dimension(self.width(), s, retina);
+        let h = scale_dimension(self.height(), s, retina);
         match native_pixel_size(self.0) {
             Some((pw, ph)) => (w.min(pw), h.min(ph)),
             None => (w, h),
@@ -109,17 +107,28 @@ impl Display {
         unsafe { CGDisplayIsOnline(self.0) != 0 }
     }
 
-    // Derived from `width` so that callers can convert between the pixel size we capture
-    // and the logical size that mouse events are expressed in.
     pub fn scale(self) -> f64 {
-        let w = unsafe { CGDisplayPixelsWide(self.0) };
-        if w == 0 {
-            return 1.;
+        self.backing_scale()
+    }
+
+    fn backing_scale(self) -> f64 {
+        let s = unsafe { BackingScaleFactor(self.0) as f64 };
+        if s > 1. {
+            s
+        } else {
+            1.
         }
-        self.width() as f64 / w as f64
     }
 
     pub fn bounds(self) -> CGRect {
         unsafe { CGDisplayBounds(self.0) }
+    }
+}
+
+fn scale_dimension(len: usize, scale: f64, retina: bool) -> usize {
+    if retina && scale > 1.0 {
+        ((len as f64) * scale).round() as usize
+    } else {
+        len
     }
 }

@@ -613,6 +613,12 @@ class _GeneralState extends State<_General> {
           'Capture screen using DirectX',
           kOptionDirectxCapture,
         ),
+      if (isMacOS && !outgoingOnly)
+        _OptionCheckBox(
+          context,
+          'Capture screen at full Retina resolution',
+          kOptionEnableRetinaCapture,
+        ),
       if (!isWeb && !incomingOnly) ...[
         _OptionCheckBox(
           context,

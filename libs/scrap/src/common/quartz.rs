@@ -11,12 +11,13 @@ pub struct Capturer {
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
         let frame = Arc::new(Mutex::new(None));
+        let retina = crate::quartz::enable_retina();
 
         let f = frame.clone();
         let inner = quartz::Capturer::new(
             display.0,
-            display.width(),
-            display.height(),
+            display.capture_width(retina),
+            display.capture_height(retina),
             quartz::PixelFormat::Argb8888,
             Default::default(),
             move |inner| {
@@ -114,16 +115,31 @@ impl Display {
             .collect())
     }
 
+    /// Size the peer is told about and the capturer must produce.
     pub fn width(&self) -> usize {
-        self.0.width()
+        self.capture_width(quartz::enable_retina())
     }
 
     pub fn height(&self) -> usize {
-        self.0.height()
+        self.capture_height(quartz::enable_retina())
     }
 
+    pub fn capture_width(&self, retina: bool) -> usize {
+        self.0.capture_width(retina)
+    }
+
+    pub fn capture_height(&self, retina: bool) -> usize {
+        self.0.capture_height(retina)
+    }
+
+    // Derived from `width` so that callers can convert between the pixel size we capture
+    // and the logical size that mouse events are expressed in.
     pub fn scale(&self) -> f64 {
-        self.0.scale()
+        let w = self.0.width();
+        if w == 0 {
+            return 1.;
+        }
+        self.width() as f64 / w as f64
     }
 
     pub fn name(&self) -> String {

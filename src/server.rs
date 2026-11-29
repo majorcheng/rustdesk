@@ -601,13 +601,20 @@ impl Server {
 
     #[cfg(target_os = "macos")]
     fn update_enable_retina(&self) {
+        let option = base::config::keys::OPTION_ENABLE_RETINA_CAPTURE;
+        // The option only gates whether Retina capture is allowed at all. The
+        // connection count still decides the rest: one video service per
+        // display at full backing scale costs a full frame of bandwidth each.
         let mut video_service_count = 0;
         for (name, service) in self.services.iter() {
             if Self::is_video_service_name(&name) && service.ok() {
                 video_service_count += 1;
             }
         }
-        *scrap::quartz::ENABLE_RETINA.lock().unwrap() = video_service_count < 2;
+        scrap::quartz::set_enable_retina(
+            video_service_count < 2
+                && hbb_common::config::option2bool(option, &Config::get_option(option)),
+        );
     }
 }
 
