@@ -10,16 +10,14 @@ use crate::{
     send_data, ClipboardFile, CliprdrError, CliprdrServiceContext, ProgressPercent,
 };
 use hbb_common::{allow_err, bail, log, ResultType};
-use objc2::{
-    exception::catch, msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType,
-};
+use objc2::{msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
 use objc2_foundation::{NSArray, NSString};
 use std::{
     io,
-    panic::AssertUnwindSafe,
     path::Path,
     sync::{
+        atomic::{AtomicIsize, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
@@ -32,7 +30,9 @@ lazy_static::lazy_static! {
 }
 
 pub const TEMP_FILE_PREFIX: &str = ".rustdesk_";
-const RUSTDESK_FILE_URL_OWNER_TYPE: &str = "com.rustdesk.file-url-owner";
+
+/// Pasteboard counter produced by our own file-url write, `-1` before the first one.
+static OWN_FILE_URL_CHANGE_COUNT: AtomicIsize = AtomicIsize::new(-1);
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(super) struct PasteObserverInfo {
@@ -297,10 +297,6 @@ impl PasteboardContext {
             )]);
             let item = objc2_app_kit::NSPasteboardItem::new();
             item.setDataProvider_forTypes(&ProtocolObject::from_id(provider), &types);
-            item.setString_forType(
-                &NSString::from_str(""),
-                &NSString::from_str(RUSTDESK_FILE_URL_OWNER_TYPE),
-            );
             self.pasteboard.clearContents();
             if !self
                 .pasteboard
@@ -310,6 +306,7 @@ impl PasteboardContext {
                     description: "failed to write objects".to_string(),
                 });
             }
+            OWN_FILE_URL_CHANGE_COUNT.store(self.pasteboard.changeCount(), Ordering::Relaxed);
         }
         Ok(())
     }
@@ -440,27 +437,17 @@ pub fn create_pasteboard_context() -> ResultType<Box<PasteboardContext>> {
 }
 
 pub fn has_rustdesk_file_url_owner() -> bool {
-    autoreleasepool(|_| unsafe {
-        let Some(pasteboard): Option<Id<NSPasteboard>> =
-            msg_send_id![NSPasteboard::class(), generalPasteboard]
-        else {
-            return false;
-        };
-        let Some(items) = pasteboard.pasteboardItems() else {
-            return false;
-        };
-        // Another process can rewrite the pasteboard while its items are enumerated; AppKit
-        // then raises "collection was mutated while being enumerated" and aborts the process.
-        // Treat that as "not ours", so the caller reads the clipboard as usual.
-        let owned = catch(AssertUnwindSafe(|| {
-            items.iter().any(|item| {
-                item.types()
-                    .iter()
-                    .any(|ty| ty.to_string() == RUSTDESK_FILE_URL_OWNER_TYPE)
-            })
-        }));
-        matches!(owned, Ok(true))
-    })
+    // Asking for the pasteboard's items, or for one item's types, makes AppKit rebuild its
+    // per-generation type cache while that same call enumerates it. On a background thread
+    // the rebuild then traps or aborts the process inside AppKit, so the answer comes from
+    // the counter our write bumped instead.
+    let Some(pasteboard): Option<Id<NSPasteboard>> =
+        (unsafe { msg_send_id![NSPasteboard::class(), generalPasteboard] })
+    else {
+        return false;
+    };
+    let own = OWN_FILE_URL_CHANGE_COUNT.load(Ordering::Relaxed);
+    own >= 0 && unsafe { pasteboard.changeCount() } == own
 }
 
 #[cfg(test)]
