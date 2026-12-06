@@ -1175,6 +1175,11 @@ impl Connection<'_> {
                     // Release the next frame only once the transport has taken this one, so it is
                     // captured fresh instead of waiting in `tx_video` behind a slow send.
                     let res = send_video_frame(&conn.inner.quic, &mut conn.stream, &value).await;
+                    if res.is_ok() {
+                        if let Some(loss) = conn.inner.quic.as_ref().and_then(|media| media.take_loss_sample()) {
+                            video_service::VIDEO_QOS.lock().unwrap().user_media_loss(id, loss);
+                        }
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));

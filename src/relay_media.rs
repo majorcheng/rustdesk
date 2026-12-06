@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hbb_common::{
     anyhow::anyhow,
@@ -32,6 +32,10 @@ const PROBE_ATTEMPTS: usize = 3;
 /// How often to look for a larger path MTU. Discovery only advances while data flows, so
 /// the size agreed at startup is not the size the path ends up with.
 const MTU_RECHECK: Duration = Duration::from_secs(2);
+/// How often to report what the datagram path carried and what it lost.
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+/// Shortest window a loss sample may cover, so a handful of packets cannot swing it.
+const LOSS_WINDOW: Duration = Duration::from_secs(1);
 /// Frames waiting for the message loop. A full queue drops the newest frame instead of
 /// growing, which is what a live stream wants: buffering only adds latency.
 const QUEUE_FRAMES: usize = 32;
@@ -75,6 +79,16 @@ pub struct MediaPath {
     mtu: AtomicUsize,
     /// Last frame id handed out; 0 means none yet.
     next_frame: AtomicU64,
+    /// Frames handed to the datagram path since the last report.
+    frames: AtomicU64,
+    /// Datagrams quinn accepted since the last report.
+    datagrams: AtomicU64,
+    /// Datagrams the path refused because it shrank under them.
+    too_large: AtomicU64,
+    /// Datagrams lost for another reason.
+    failed: AtomicU64,
+    /// Loss sampling state: when the last window started, and the counters it started at.
+    loss: Mutex<Option<(Instant, u64, u64)>>,
     incoming: mpsc::Sender<Vec<u8>>,
 }
 
@@ -97,6 +111,7 @@ impl MediaPath {
             .mtu()
             .ok_or_else(|| anyhow!("media datagrams not negotiated"))?;
         let frame_id = self.next_frame.fetch_add(1, Ordering::Relaxed) + 1;
+        self.frames.fetch_add(1, Ordering::Relaxed);
         if frame_id == 1 {
             log::info!(
                 "Media frame published to datagrams, {} bytes",
@@ -109,6 +124,7 @@ impl MediaPath {
                 // that the datagram route is gone: shrink with it instead of leaving media
                 // on the reliable stream for the rest of the session.
                 if matches!(err, SendDatagramError::TooLarge) {
+                    self.too_large.fetch_add(1, Ordering::Relaxed);
                     let current = self.transport.max_datagram_size().unwrap_or(0);
                     if current < MIN_USABLE_MTU {
                         self.mtu.store(0, Ordering::Relaxed);
@@ -122,6 +138,7 @@ impl MediaPath {
                     }
                     return Err(err.into());
                 }
+                self.failed.fetch_add(1, Ordering::Relaxed);
                 self.mtu.store(0, Ordering::Relaxed);
                 log::info!(
                     "Media datagram send failed, falling back to the reliable stream: {}",
@@ -129,8 +146,31 @@ impl MediaPath {
                 );
                 return Err(err.into());
             }
+            self.datagrams.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Share of packets the path lost since the previous sample, at most once a second.
+    ///
+    /// `None` until a window has passed, so a caller never acts on a rate taken over a
+    /// handful of packets.
+    pub fn take_loss_sample(&self) -> Option<f32> {
+        let (sent, lost, _, _) = self.transport.path_state();
+        let mut window = self.loss.lock().unwrap();
+        let Some((since, sent_at, lost_at)) = *window else {
+            *window = Some((Instant::now(), sent, lost));
+            return None;
+        };
+        if since.elapsed() < LOSS_WINDOW {
+            return None;
+        }
+        *window = Some((Instant::now(), sent, lost));
+        let sent = sent.saturating_sub(sent_at);
+        if sent == 0 {
+            return None;
+        }
+        Some(lost.saturating_sub(lost_at) as f32 / sent as f32)
     }
 
     fn set_mtu(&self, mtu: usize) {
@@ -165,6 +205,11 @@ pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPa
         transport,
         mtu: AtomicUsize::new(0),
         next_frame: AtomicU64::new(0),
+        frames: AtomicU64::new(0),
+        datagrams: AtomicU64::new(0),
+        too_large: AtomicU64::new(0),
+        failed: AtomicU64::new(0),
+        loss: Mutex::new(None),
         incoming: tx,
     });
     log::info!(
@@ -201,6 +246,10 @@ async fn run(path: Arc<MediaPath>) {
     let mut recheck = tokio::time::interval(MTU_RECHECK);
     recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
     recheck.tick().await;
+    let mut report = tokio::time::interval(REPORT_INTERVAL);
+    report.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    report.tick().await;
+    let mut since = Instant::now();
 
     loop {
         tokio::select! {
@@ -269,6 +318,36 @@ async fn run(path: Arc<MediaPath>) {
                         log::debug!("Media probe failed: {}", err);
                     }
                 }
+            }
+            _ = report.tick() => {
+                let elapsed = since.elapsed().as_secs_f64().max(0.001);
+                since = Instant::now();
+                let frames = path.frames.swap(0, Ordering::Relaxed);
+                let datagrams = path.datagrams.swap(0, Ordering::Relaxed);
+                let completed = std::mem::take(&mut reassembler.completed);
+                let abandoned = std::mem::take(&mut reassembler.abandoned);
+                let shards = std::mem::take(&mut reassembler.shards);
+                let received = completed + abandoned;
+                let (sent, lost, rtt, cwnd) = path.transport.path_state();
+                log::info!(
+                    "Media datagrams: {:.1} frames/s, {:.1} datagrams/frame, mtu {}, {} too large, {} failed, {:.1}% of {} frames unrecovered, {} shards, {} of {} packets lost, rtt {} ms, cwnd {}",
+                    frames as f64 / elapsed,
+                    datagrams as f64 / frames.max(1) as f64,
+                    path.mtu().unwrap_or(0),
+                    path.too_large.swap(0, Ordering::Relaxed),
+                    path.failed.swap(0, Ordering::Relaxed),
+                    if received == 0 {
+                        0.0
+                    } else {
+                        abandoned as f64 * 100.0 / received as f64
+                    },
+                    received,
+                    shards,
+                    lost,
+                    sent,
+                    rtt.as_millis(),
+                    cwnd
+                );
             }
             _ = interval.tick(), if path.mtu().is_none() => {
                 if attempts >= PROBE_ATTEMPTS {

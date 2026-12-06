@@ -89,3 +89,28 @@ fn static_to_dynamic_ratio_recovery() {
         }
     }
 }
+
+#[test]
+fn packet_loss_cuts_the_ratio_without_a_delay_spike() {
+    let mut qos = session(true);
+    let before = qos.ratio();
+    qos.user_media_loss(1, 0.06);
+    second(&mut qos, 10, true);
+    assert!(
+        qos.ratio() < before,
+        "loss cuts the ratio even with no queue delay: {} vs {}",
+        qos.ratio(),
+        before
+    );
+    let cut = qos.ratio();
+    qos.user_media_loss(1, 0.0);
+    for _ in 0..4 {
+        second(&mut qos, 10, true);
+    }
+    assert!(
+        qos.ratio() > cut,
+        "a clean path lets the ratio climb again: {} vs {}",
+        qos.ratio(),
+        cut
+    );
+}

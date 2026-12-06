@@ -259,6 +259,13 @@ impl QuicRelayTransport {
         self.connection.max_datagram_size()
     }
 
+    /// Packets sent and lost on the current path so far.
+    /// Packets sent and lost, plus the RTT and congestion window, of the current path.
+    pub fn path_state(&self) -> (u64, u64, Duration, u64) {
+        let path = self.connection.stats().path;
+        (path.sent_packets, path.lost_packets, path.rtt, path.cwnd)
+    }
+
     /// Read one datagram; `None` once the connection is gone.
     pub async fn recv_datagram(&self) -> Option<Bytes> {
         self.connection.read_datagram().await.ok()

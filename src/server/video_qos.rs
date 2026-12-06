@@ -38,6 +38,7 @@ b. 3 seconds timeout => update ratio according to network delay
     one slow reply or one short stall does not, and one user's spike is never paired
     with another user's confirmation.
 c. confirmed congestion => decrease ratio at once, when the 3 seconds cooldown allows
+d. transport loss above LOSS_THRESHOLD => same decrease, whatever the delay shows.
 
 delay:
     TestDelay shares the video stream, so it measures the queue in front of it rather
@@ -64,6 +65,7 @@ const HISTORY_DELAY_LEN: usize = 2;
 const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
+const LOSS_THRESHOLD: f32 = 0.03; // path loss above which the bitrate is cut
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
 
 #[derive(Default, Debug, Clone)]
@@ -82,6 +84,7 @@ struct UserDelay {
     samples_since_restore: Option<u8>,  // set by a restore, cleared once it proved stable
     stall_reference_fps: Option<u32>,   // fps when the outstanding probe passed two seconds
     startup_good_samples: u8,           // u8::MAX permanently ends startup acceleration
+    loss: f32,                          // share of packets the path lost, from the transport
 }
 
 impl UserDelay {
@@ -218,7 +221,7 @@ impl UserDelay {
     // outstanding at the second tick past two seconds.  One slow reply or one short
     // stall is jitter, and a static screen would never earn the cut back.
     fn needs_bitrate_reduction(&self) -> bool {
-        self.consecutive_bad_samples >= 2 || self.stall_ticks >= 2
+        self.consecutive_bad_samples >= 2 || self.stall_ticks >= 2 || self.loss >= LOSS_THRESHOLD
     }
 
     // The bitrate step this viewer's own evidence calls for, None when it calls for
@@ -230,6 +233,14 @@ impl UserDelay {
         }
         let excess = self.avg_delay();
         let confirmed = self.consecutive_bad_samples >= 3;
+        if self.loss >= LOSS_THRESHOLD {
+            // Loss says the path cannot carry what is sent, whatever the queue delay shows.
+            return Some(if self.loss >= 2.0 * LOSS_THRESHOLD {
+                0.7
+            } else {
+                0.9
+            });
+        }
         Some(if excess < 200 {
             0.95
         } else if excess < 300 {
@@ -595,6 +606,23 @@ impl VideoQoS {
         {
             self.adjust_ratio(false);
         }
+    }
+
+    /// Packet loss reported by the transport that carries this viewer's stream.
+    ///
+    /// `TestDelay` shares the video stream and measures the queue in front of it, which
+    /// says nothing once frames travel as datagrams; loss is then the congestion signal.
+    pub fn user_media_loss(&mut self, id: i32, loss: f32) {
+        let Some(user) = self.users.get_mut(&id) else {
+            return;
+        };
+        // Report the crossings only: the sample repeats every second while it holds.
+        if loss >= LOSS_THRESHOLD && user.delay.loss < LOSS_THRESHOLD {
+            log::info!("Path loss {:.1}% on connection {id}", loss * 100.0);
+        } else if loss < LOSS_THRESHOLD && user.delay.loss >= LOSS_THRESHOLD {
+            log::info!("Path loss back to {:.1}% on connection {id}", loss * 100.0);
+        }
+        user.delay.loss = loss;
     }
 
     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
