@@ -835,5 +835,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "啟用 Unicode 輸入"),
         ("unicode-input-tip", "擷取 KeePassXC 自動輸入等工具傳送的 Unicode 文字。需要使用輸入來源 1。"),
         ("Remote terminal access requires an active desktop session", "若要存取遠端終端機，必須有作用中的桌面工作階段"),
+        ("Relay transport", "中繼傳輸"),
+        ("relay-transport-tip", "自動會先嘗試 QUIC，失敗後回退到 TCP。僅 QUIC 時不回退，連線失敗即報錯，需在 ID/中繼伺服器對話框裡填寫中繼 QUIC pin。"),
+        ("Prefer QUIC", "優先 QUIC"),
+        ("QUIC only", "僅 QUIC"),
+        ("TCP only", "僅 TCP"),
+        ("Relay QUIC pin", "中繼 QUIC pin"),
+        ("relay-quic-pin-invalid", "pin 需為 sha256: 前綴加憑證 SHA-256 的 base64。"),
     ].iter().cloned().collect();
 }

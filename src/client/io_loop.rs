@@ -289,6 +289,25 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
+                // Media frames arrive out of band on the relay's datagram channel; without
+                // one, the receiver below never yields.
+                let mut _media_tx = None;
+                // Keep `media_path` alive for the whole loop: it owns the quinn Endpoint,
+                // which closes all QUIC streams when dropped.
+                let (media_path, mut rx_media) =
+                    match crate::relay_media::take_incoming(peer.local_addr()) {
+                        Some((rx, path)) => (Some(path), rx),
+                        None => {
+                            let (tx, rx) = hbb_common::tokio::sync::mpsc::channel(1);
+                            _media_tx = Some(tx);
+                            (None, rx)
+                        }
+                    };
+                // The label set above can only say "Relay"; a relay leg that is muxing media
+                // datagrams runs over QUIC, and the session tab should name it that.
+                if !direct && media_path.is_some() {
+                    self.handler.set_connection_type(is_secured, direct, "QUIC");
+                }
 
                 loop {
                     tokio::select! {
@@ -320,6 +339,17 @@ impl<T: InvokeUiSession> Remote<T> {
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
                                 }
                                 break;
+                            }
+                        }
+                        Some(bytes) = rx_media.recv() => {
+                            last_recv_time = Instant::now();
+                            if !received {
+                                received = true;
+                                self.handler.update_received(true);
+                            }
+                            self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
+                            if !self.handle_msg_from_peer(&bytes, &mut peer).await {
+                                break
                             }
                         }
                         d = self.receiver.recv() => {
@@ -426,6 +456,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
+                // End the relay leg with the session. Left open by a lingering stream, the
+                // connection keeps the peer's slots (privacy mode ownership among them) until
+                // the relay's write timeout notices.
+                if let Some(path) = media_path.as_ref() {
+                    path.close().await;
+                }
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();

@@ -648,6 +648,7 @@ class _GeneralState extends State<_General> {
         ),
       ],
       if (!incomingOnly) ...webrtcOptions(context),
+      if (!isWeb && !incomingOnly) relayTransportOption(context),
       if (!isWeb && !incomingOnly)
         Tooltip(
           message: translate('sync-clipboard-between-sessions-tip'),
@@ -1015,6 +1016,41 @@ class _GeneralState extends State<_General> {
         );
       }(),
     ];
+  }
+
+  // The relay leg can ride QUIC or TCP. Auto tries QUIC first and falls back to
+  // TCP; the other two pin the operator's intent for when the fallback would
+  // hide a relay that cannot take QUIC.
+  Widget relayTransportOption(BuildContext context) {
+    final stored = bind.mainGetLocalOption(key: kOptionRelayTransport);
+    final current = stored.trim().toLowerCase();
+    final isOptFixed = isOptionFixed(kOptionRelayTransport);
+    return Tooltip(
+      message: translate('relay-transport-tip'),
+      child: _SubLabeledWidget(
+        context,
+        'Relay transport',
+        SizedBox(
+          width: 200,
+          child: ComboBox(
+            keys: const ['auto', 'quic', 'tcp'],
+            values: [
+              translate('Prefer QUIC'),
+              translate('QUIC only'),
+              translate('TCP only'),
+            ],
+            initialKey: current.isEmpty ? 'auto' : current,
+            enabled: !isOptFixed,
+            onChanged: (key) async {
+              await bind.mainSetLocalOption(
+                  key: kOptionRelayTransport, value: key);
+              setState(() {});
+            },
+          ),
+        ),
+        enabled: !isOptFixed,
+      ),
+    );
   }
 }
 

@@ -1376,6 +1376,9 @@ pub fn get_local_option(key: &str) -> String {
     if key == "lang" && (v == "pt" || v == "br") {
         return "pt-br".to_owned();
     }
+    if key == keys::OPTION_RELAY_QUIC_PIN && v.is_empty() {
+        return crate::quic_relay::DEFAULT_RELAY_QUIC_PIN.to_owned();
+    }
     v
 }
 

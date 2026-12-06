@@ -10,11 +10,14 @@ use crate::{
     send_data, ClipboardFile, CliprdrError, CliprdrServiceContext, ProgressPercent,
 };
 use hbb_common::{allow_err, bail, log, ResultType};
-use objc2::{msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType};
+use objc2::{
+    exception::catch, msg_send_id, rc::autoreleasepool, rc::Id, runtime::ProtocolObject, ClassType,
+};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
 use objc2_foundation::{NSArray, NSString};
 use std::{
     io,
+    panic::AssertUnwindSafe,
     path::Path,
     sync::{
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
@@ -446,11 +449,17 @@ pub fn has_rustdesk_file_url_owner() -> bool {
         let Some(items) = pasteboard.pasteboardItems() else {
             return false;
         };
-        items.iter().any(|item| {
-            item.types()
-                .iter()
-                .any(|ty| ty.to_string() == RUSTDESK_FILE_URL_OWNER_TYPE)
-        })
+        // Another process can rewrite the pasteboard while its items are enumerated; AppKit
+        // then raises "collection was mutated while being enumerated" and aborts the process.
+        // Treat that as "not ours", so the caller reads the clipboard as usual.
+        let owned = catch(AssertUnwindSafe(|| {
+            items.iter().any(|item| {
+                item.types()
+                    .iter()
+                    .any(|ty| ty.to_string() == RUSTDESK_FILE_URL_OWNER_TYPE)
+            })
+        }));
+        matches!(owned, Ok(true))
     })
 }
 

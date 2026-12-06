@@ -1,0 +1,260 @@
+//! Media channel of a QUIC relay connection.
+//!
+//! Both peers run the same code, so each side answers a media probe and each side probes
+//! the other. The probe proves the datagram exchange works end to end before any frame is
+//! committed to it: a peer that does not know the protocol never answers, and the caller
+//! keeps media on the reliable stream exactly as before.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hbb_common::{
+    anyhow::anyhow,
+    bytes::Bytes,
+    log,
+    tokio::{self, sync::mpsc, time::MissedTickBehavior},
+    ResultType,
+};
+
+use crate::quic_relay::QuicRelayTransport;
+use crate::relay_datagram::{self, Frame, Reassembler, MIN_USABLE_MTU};
+
+/// Wait between probes. Short enough to settle before the first frame, long enough not to
+/// crowd the reliable stream's handshake.
+const PROBE_INTERVAL: Duration = Duration::from_millis(500);
+/// Give up after this many unanswered probes; media stays on the reliable stream for the
+/// rest of the session.
+const PROBE_ATTEMPTS: usize = 3;
+/// Frames waiting for the message loop. A full queue drops the newest frame instead of
+/// growing, which is what a live stream wants: buffering only adds latency.
+const QUEUE_FRAMES: usize = 32;
+
+/// Reassembled media frames waiting for the connection's message loop.
+///
+/// Keyed by the stream's local address because that is the only handle the loop has on the
+/// connection. The `Arc<MediaPath>` is kept here so the `quinn::Endpoint` inside it is not
+/// dropped before the io_loop has a chance to call `take_incoming`. An entry is taken once
+/// and dropped when the io_loop exits, closing the QUIC connection cleanly.
+static INCOMING: Mutex<Option<HashMap<SocketAddr, (mpsc::Receiver<Vec<u8>>, Arc<MediaPath>)>>> =
+    Mutex::new(None);
+
+/// Hand a connection's reassembled media frames and its keep-alive handle to the message
+/// loop. Returns `None` when the connection has no media channel.
+pub fn take_incoming(key: SocketAddr) -> Option<(mpsc::Receiver<Vec<u8>>, Arc<MediaPath>)> {
+    let mut guard = INCOMING.lock().ok()?;
+    guard.as_mut()?.remove(&key)
+}
+
+fn register(key: SocketAddr, rx: mpsc::Receiver<Vec<u8>>, path: Arc<MediaPath>) {
+    if let Ok(mut guard) = INCOMING.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(key, (rx, path));
+    }
+}
+
+fn unregister(key: SocketAddr) {
+    if let Ok(mut guard) = INCOMING.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.remove(&key);
+        }
+    }
+}
+
+/// Shared state of one connection's media channel.
+pub struct MediaPath {
+    transport: Arc<QuicRelayTransport>,
+    /// Negotiated shard size, or 0 while not negotiated.
+    mtu: AtomicUsize,
+    /// Last frame id handed out; 0 means none yet.
+    next_frame: AtomicU64,
+    incoming: mpsc::Sender<Vec<u8>>,
+}
+
+impl MediaPath {
+    /// Negotiated datagram size, once the peer has answered a probe.
+    pub fn mtu(&self) -> Option<usize> {
+        match self.mtu.load(Ordering::Relaxed) {
+            0 => None,
+            mtu => Some(mtu),
+        }
+    }
+
+    /// Send one media frame, chunked and parity-protected, without any retransmission.
+    ///
+    /// Returns an error once the path has failed; the caller then writes the frame to the
+    /// reliable stream instead. The path is not retried within the session, because a
+    /// failure here means the datagram route broke, not that this one frame was unlucky.
+    pub fn send_frame(&self, payload: &[u8]) -> ResultType<()> {
+        let mtu = self
+            .mtu()
+            .ok_or_else(|| anyhow!("media datagrams not negotiated"))?;
+        let frame_id = self.next_frame.fetch_add(1, Ordering::Relaxed) + 1;
+        if frame_id == 1 {
+            log::info!(
+                "Media frame published to datagrams, {} bytes",
+                payload.len()
+            );
+        }
+        for shard in relay_datagram::shard_payload(frame_id, payload, mtu) {
+            if let Err(err) = self.transport.send_datagram(Bytes::from(shard)) {
+                self.mtu.store(0, Ordering::Relaxed);
+                log::info!(
+                    "Media datagram send failed, falling back to the reliable stream: {}",
+                    err
+                );
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn set_mtu(&self, mtu: usize) {
+        if mtu >= MIN_USABLE_MTU {
+            self.mtu.store(mtu, Ordering::Relaxed);
+        }
+    }
+
+    /// Close the session's QUIC connection.
+    ///
+    /// The session is over once its loop exits, but the connection can outlive it while a
+    /// cleanup task still holds a stream open. The relay then only notices after its write
+    /// timeout, and the peer keeps this connection's slots until it does, including privacy
+    /// mode ownership.
+    pub async fn close(&self) {
+        self.transport.close(b"session ended").await;
+    }
+
+    /// Largest datagram this side can send, capped at what the peer reported.
+    fn local_mtu(&self) -> Option<usize> {
+        self.transport
+            .max_datagram_size()
+            .filter(|mtu| *mtu >= MIN_USABLE_MTU)
+    }
+}
+
+/// Start the channel: answers probes from the peer, probes it in turn, and rebuilds the
+/// media frames it receives.
+pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPath> {
+    let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+    let path = Arc::new(MediaPath {
+        transport,
+        mtu: AtomicUsize::new(0),
+        next_frame: AtomicU64::new(0),
+        incoming: tx,
+    });
+    log::info!(
+        "Media channel started for {}, local datagram size {:?}",
+        key,
+        path.transport.max_datagram_size()
+    );
+    register(key, rx, path.clone());
+    let task = path.clone();
+    tokio::spawn(async move {
+        run(task).await;
+        unregister(key);
+    });
+    path
+}
+
+async fn run(path: Arc<MediaPath>) {
+    let local = match path.local_mtu() {
+        Some(mtu) => mtu,
+        None => {
+            log::info!(
+                "Media datagrams unavailable: path MTU below {} bytes",
+                MIN_USABLE_MTU
+            );
+            return;
+        }
+    };
+    let probe = Bytes::from(relay_datagram::encode_probe(local));
+    let mut attempts = 0usize;
+    let mut reassembler = Reassembler::default();
+    let mut first_frame = true;
+    let mut interval = tokio::time::interval(PROBE_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            datagram = path.transport.recv_datagram() => {
+                let Some(datagram) = datagram else {
+                    log::debug!("Media datagram channel closed");
+                    return;
+                };
+                match relay_datagram::parse(&datagram) {
+                    Some(Frame::Probe { mtu }) => {
+                        let own = path.transport.max_datagram_size().unwrap_or(0);
+                        let reply = if own >= MIN_USABLE_MTU {
+                            let negotiated = mtu.min(own);
+                            path.set_mtu(negotiated);
+                            log::info!("Media datagrams opened by peer probe, {} bytes per shard", negotiated);
+                            relay_datagram::encode_probe_ack(own)
+                        } else {
+                            relay_datagram::encode_probe_nack()
+                        };
+                        if let Err(err) = path.transport.send_datagram(Bytes::from(reply)) {
+                            log::debug!("Media probe reply failed: {}", err);
+                        }
+                    }
+                    Some(Frame::ProbeAck { mtu }) => {
+                        if path.mtu().is_none() {
+                            path.set_mtu(mtu.min(local));
+                            match path.mtu() {
+                                Some(mtu) => log::info!(
+                                    "Media datagrams enabled, {} bytes per shard",
+                                    mtu
+                                ),
+                                None => log::info!(
+                                    "Peer datagram size {} is too small for media",
+                                    mtu
+                                ),
+                            }
+                        }
+                    }
+                    Some(Frame::ProbeNack) => {
+                        log::info!("Peer refused media datagrams, staying on the reliable stream");
+                        return;
+                    }
+                    Some(Frame::Data(shard)) => {
+                        if let Some(frame) = reassembler.push(shard) {
+                            if std::mem::replace(&mut first_frame, false) {
+                                log::info!("Media datagram frame reassembled, {} bytes", frame.len());
+                            }
+                            // A full queue or a gone message loop both mean the same thing
+                            // for live media: drop the frame instead of waiting for it.
+                            let _ = path.incoming.try_send(frame);
+                        }
+                    }
+                    None => log::trace!("Unknown media datagram, ignoring"),
+                }
+            }
+            _ = interval.tick(), if path.mtu().is_none() => {
+                if attempts >= PROBE_ATTEMPTS {
+                    log::info!("Media probe unanswered, staying on the reliable stream");
+                    return;
+                }
+                attempts += 1;
+                log::debug!("Media probe {} sent", attempts);
+                if let Err(err) = path.transport.send_datagram(probe.clone()) {
+                    log::debug!("Media probe failed: {}", err);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MIN_USABLE_MTU;
+
+    #[test]
+    fn usable_mtu_floor_leaves_room_for_a_group() {
+        // At the floor, 16 data shards still carry a meaningful payload each.
+        assert!(crate::relay_datagram::shard_capacity(MIN_USABLE_MTU) > 800);
+    }
+}

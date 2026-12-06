@@ -835,5 +835,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Увімкнути введення Unicode"),
         ("unicode-input-tip", "Перехоплювати текст Unicode, надісланий такими інструментами, як KeePassXC Auto-Type. Потрібне джерело введення 1."),
         ("Remote terminal access requires an active desktop session", "Для віддаленого доступу до термінала потрібен активний сеанс стільниці"),
+        ("Relay transport", ""),
+        ("relay-transport-tip", ""),
+        ("Prefer QUIC", ""),
+        ("QUIC only", ""),
+        ("TCP only", ""),
+        ("Relay QUIC pin", ""),
+        ("relay-quic-pin-invalid", ""),
     ].iter().cloned().collect();
 }

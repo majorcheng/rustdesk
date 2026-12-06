@@ -250,11 +250,34 @@ pub static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
 
+/// Put a video frame on the datagram path when it is active, else on the reliable stream.
+///
+/// The datagram path never preserves order or retransmits: a frame that does not arrive
+/// intact is skipped by the decoder instead of delaying the frames behind it.
+async fn send_video_frame(
+    media: &Option<Arc<crate::relay_media::MediaPath>>,
+    stream: &mut Stream,
+    value: &Message,
+) -> ResultType<()> {
+    if let Some(media) = media {
+        if media.mtu().is_some() {
+            if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(value) {
+                if media.send_frame(&bytes).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    stream.send(value).await
+}
+
 #[derive(Clone, Default)]
 pub struct ConnInner {
     id: i32,
     tx: Option<Sender>,
     tx_video: Option<Sender>,
+    /// Datagram channel of a QUIC relay connection; media may bypass the streams above.
+    quic: Option<Arc<crate::relay_media::MediaPath>>,
 }
 
 struct InputMouse {
@@ -487,7 +510,12 @@ pub struct Connection<'a> {
 
 impl ConnInner {
     pub fn new(id: i32, tx: Option<Sender>, tx_video: Option<Sender>) -> Self {
-        Self { id, tx, tx_video }
+        Self {
+            id,
+            tx,
+            tx_video,
+            quic: None,
+        }
     }
 }
 
@@ -576,6 +604,7 @@ impl Connection<'_> {
             control_permissions,
             controlled_context,
             is_kcp,
+            quic,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -610,6 +639,7 @@ impl Connection<'_> {
                 id,
                 tx: Some(tx),
                 tx_video: Some(tx_video),
+                quic,
             },
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
@@ -1080,6 +1110,13 @@ impl Connection<'_> {
                     }
                 },
                 res = conn.stream.next() => {
+                    // Every transport ends this stream with None (TCP EOF, WebSocket close, WebRTC
+                    // data channel end, KCP end). Ignoring it left the session -- and with it the
+                    // privacy mode it owns -- alive until the 30s inactivity timeout, so a peer
+                    // that closed could not reconnect under the same privacy mode.
+                    if res.is_none() {
+                        break;
+                    }
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -1137,7 +1174,7 @@ impl Connection<'_> {
                 Some((instant, value)) = rx_video.recv() => {
                     // Release the next frame only once the transport has taken this one, so it is
                     // captured fresh instead of waiting in `tx_video` behind a slow send.
-                    let res = conn.stream.send(&value as &Message).await;
+                    let res = send_video_frame(&conn.inner.quic, &mut conn.stream, &value).await;
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));

@@ -481,7 +481,11 @@ class _DesktopTabState extends State<DesktopTab>
 
     // hide window on close
     if (isMainWindow) {
-      if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
+      // On macOS the window is hidden to the tray rather than closed, so it stays
+      // registered: unregistering it makes onActiveWindowChanged() see an empty set
+      // and terminate the app.
+      if (!isMacOS &&
+          rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
         await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
       }
       if (await _isLinuxWindowClosed()) return;

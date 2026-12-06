@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:get/get.dart';
 
 import '../../common.dart';
+import '../../consts.dart';
 import '../../models/platform_model.dart';
 
 void _showSuccess() {
@@ -77,10 +78,13 @@ void showServerSettingsWithValue(
   final relayCtrl = TextEditingController(text: serverConfig.relayServer);
   final apiCtrl = TextEditingController(text: serverConfig.apiServer);
   final keyCtrl = TextEditingController(text: serverConfig.key);
+  final pinCtrl = TextEditingController(
+      text: bind.mainGetLocalOption(key: kOptionRelayQuicPin));
 
   RxString idServerMsg = ''.obs;
   RxString relayServerMsg = ''.obs;
   RxString apiServerMsg = ''.obs;
+  RxString pinMsg = ''.obs;
 
   final controllers = [idCtrl, relayCtrl, apiCtrl, keyCtrl];
   final errMsgs = [
@@ -91,7 +95,18 @@ void showServerSettingsWithValue(
 
   dialogManager.show((setState, close, context) {
     Future<bool> submit() async {
+      final pin = pinCtrl.text.trim();
+      // The pin is what binds a QUIC relay connection to this relay, so a
+      // malformed one is rejected here instead of failing a session later.
+      if (pin.isNotEmpty &&
+          !RegExp(r'^sha256:[A-Za-z0-9+/]{43}=$').hasMatch(pin)) {
+        setState(() {
+          pinMsg.value = translate('relay-quic-pin-invalid');
+        });
+        return false;
+      }
       setState(() {
+        pinMsg.value = '';
         isInProgress = true;
       });
       bool ret = await setServerConfig(
@@ -102,6 +117,9 @@ void showServerSettingsWithValue(
               relayServer: relayCtrl.text.trim(),
               apiServer: apiCtrl.text.trim(),
               key: keyCtrl.text.trim()));
+      if (ret) {
+        await bind.mainSetLocalOption(key: kOptionRelayQuicPin, value: pin);
+      }
       setState(() {
         isInProgress = false;
       });
@@ -191,6 +209,11 @@ void showServerSettingsWithValue(
                   ),
                   SizedBox(height: 8),
                   buildField('Key', keyCtrl, ''),
+                  if (!isWeb) ...[
+                    SizedBox(height: 8),
+                    buildField(
+                        translate('Relay QUIC pin'), pinCtrl, pinMsg.value),
+                  ],
                   if (isInProgress)
                     Padding(
                       padding: EdgeInsets.only(top: 8),

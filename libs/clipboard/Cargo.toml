@@ -49,7 +49,7 @@ fuser = {git="https://github.com/rustdesk-org/fuser", branch = "refact/tag-0.16.
 [target.'cfg(target_os = "macos")'.dependencies]
 cacao = {git="https://github.com/clslaid/cacao", branch = "feat/set-file-urls", optional = true}
 # Use `relax-void-encoding`, as that allows us to pass `c_void` instead of implementing `Encode` correctly for `&CGImageRef`
-objc2 = { version = "0.5.1", features = ["relax-void-encoding"] }
+objc2 = { version = "0.5.1", features = ["exception", "relax-void-encoding"] }
 objc2-foundation = { version = "0.2.0", features = ["NSArray", "NSString", "NSEnumerator", "NSGeometry", "NSProgress"] }
 objc2-app-kit = { version = "0.2.0", features = ["NSPasteboard", "NSPasteboardItem", "NSImage", "NSFilePromiseProvider"] }
 uuid = { version = "1.3", features = ["v4"] }

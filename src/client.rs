@@ -1864,12 +1864,6 @@ impl Client {
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-        let mut conn = connect_tcp(
-            ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-            CONNECT_TIMEOUT,
-        )
-        .await
-        .with_context(|| "Failed to connect to relay server")?;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
@@ -1878,6 +1872,30 @@ impl Client {
             conn_type: conn_type.into(),
             ..Default::default()
         });
+        // QUIC cannot traverse the configured proxy, so a proxied client keeps TCP.
+        if !use_ws_proxy && !Config::is_proxy() {
+            use super::quic_relay::RelayOutcome;
+            match super::quic_relay::connect_relay(
+                &check_ws(&relay_server),
+                ipv4,
+                Duration::from_millis(CONNECT_TIMEOUT),
+                &msg_out,
+            )
+            .await
+            {
+                RelayOutcome::Connected(conn, _media) => return Ok(conn),
+                RelayOutcome::Fallback(reason) => {
+                    log::info!("QUIC relay not used: {}", reason)
+                }
+                RelayOutcome::Fatal(err) => return Err(err),
+            }
+        }
+        let mut conn = connect_tcp(
+            ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+            CONNECT_TIMEOUT,
+        )
+        .await
+        .with_context(|| "Failed to connect to relay server")?;
         conn.send(&msg_out).await?;
         Ok(conn)
     }

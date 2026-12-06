@@ -78,3 +78,6 @@ pub mod privacy_mode;
 pub mod virtual_display_manager;
 
 mod kcp_stream;
+mod quic_relay;
+mod relay_datagram;
+mod relay_media;

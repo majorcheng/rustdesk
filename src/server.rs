@@ -91,6 +91,9 @@ pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
     pub is_kcp: bool,
+    /// Datagram channel of a relay connection carried over QUIC, for media that must not
+    /// wait behind the reliable stream.
+    pub quic: Option<std::sync::Arc<crate::relay_media::MediaPath>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -408,11 +411,6 @@ async fn create_relay_connection_(
     // The proxy's address family does not constrain the relay target.
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
-    let mut stream = socket_client::connect_tcp(
-        socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-        CONNECT_TIMEOUT,
-    )
-    .await?;
     let mut msg_out = RendezvousMessage::new();
     let licence_key = crate::get_key(true).await;
     msg_out.set_request_relay(RequestRelay {
@@ -420,6 +418,30 @@ async fn create_relay_connection_(
         uuid,
         ..Default::default()
     });
+    let mut meta = meta;
+    if !use_ws_proxy && !Config::is_proxy() {
+        use crate::quic_relay::RelayOutcome;
+        match crate::quic_relay::connect_relay(
+            &check_ws(&relay_server),
+            ipv4,
+            std::time::Duration::from_millis(CONNECT_TIMEOUT),
+            &msg_out,
+        )
+        .await
+        {
+            RelayOutcome::Connected(stream, media) => {
+                meta.quic = Some(media);
+                return create_tcp_connection(server, stream, peer_addr, secure, meta).await;
+            }
+            RelayOutcome::Fallback(reason) => log::info!("QUIC relay not used: {}", reason),
+            RelayOutcome::Fatal(err) => return Err(err),
+        }
+    }
+    let mut stream = socket_client::connect_tcp(
+        socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+        CONNECT_TIMEOUT,
+    )
+    .await?;
     stream.send(&msg_out).await?;
     create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
     Ok(())

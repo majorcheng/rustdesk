@@ -151,6 +151,11 @@ pub const OPTION_ENABLE_PORT_FORWARD_MUX: &str = "enable-port-forward-mux";
 pub const OPTION_ENABLE_WEBRTC: &str = "enable-webrtc";
 pub const OPTION_RELAY_FALLBACK_DELAY: &str = "relay-fallback-delay";
 pub const OPTION_ALLOW_KCP_CC: &str = "allow-kcp-congestion-control";
+/// SHA-256 pin of the QUIC relay certificate, `sha256:<base64>`. Required by
+/// `relay-transport=quic`; there is no unauthenticated fallback.
+pub const OPTION_RELAY_QUIC_PIN: &str = "relay-quic-pin";
+/// How to reach the relay: `auto` (QUIC when a pin is set, else TCP), `quic` or `tcp`.
+pub const OPTION_RELAY_TRANSPORT: &str = "relay-transport";
 pub const OPTION_HIDE_USERNAME_ON_CARD: &str = "hide-username-on-card";
 pub const OPTION_HIDE_HELP_CARDS: &str = "hide-help-cards";
 pub const OPTION_DEFAULT_CONNECT_PASSWORD: &str = "default-connect-password";
@@ -284,6 +289,8 @@ pub const KEYS_LOCAL_SETTINGS: &[&str] = &[
     OPTION_ENABLE_PORT_FORWARD_MUX,
     OPTION_ENABLE_WEBRTC,
     OPTION_RELAY_FALLBACK_DELAY,
+    OPTION_RELAY_QUIC_PIN,
+    OPTION_RELAY_TRANSPORT,
     OPTION_TOUCH_MODE,
     OPTION_SHOW_VIRTUAL_MOUSE,
     OPTION_SHOW_VIRTUAL_JOYSTICK,
