@@ -20,7 +20,7 @@ use hbb_common::{
     protobuf::{Enum, Message as _},
     rendezvous_proto::*,
     socket_client,
-    sodiumoxide::crypto::{box_, sign},
+    sodiumoxide::crypto::{box_, secretbox, sign},
     timeout, tokio,
     websocket::{check_ws, is_ws_endpoint},
     ResultType, Stream,
@@ -232,12 +232,24 @@ pub async fn create_tcp_connection(
     };
     // Before the handshake, so its read is bounded too; lifted again at authorization.
     stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
-    tokio::select! {
-        handshake = identity_handshake(&mut stream, secure) => handshake?,
+    let handshake = tokio::select! {
+        handshake = identity_handshake(
+            &mut stream,
+            secure,
+            crate::bulk_stream::supported(meta.quic.as_ref()),
+        ) => handshake?,
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
         }
-    }
+    };
+    // Opened here, before the session starts and before the controller's first message, so no
+    // clipboard message is ever in flight on the session connection.
+    let clip = match handshake {
+        Some((key, peer_bulk)) => {
+            crate::bulk_stream::open_controlled(meta.quic.as_ref(), &key, peer_bulk).await
+        }
+        None => None,
+    };
 
     #[cfg(target_os = "macos")]
     {
@@ -258,14 +270,21 @@ pub async fn create_tcp_connection(
         Arc::downgrade(&server),
         meta,
         unauthorized,
+        clip,
     )
     .await;
     Ok(())
 }
 
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
-/// Separate so it can be raced against the connection's eviction.
-async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
+/// Separate so it can be raced against the connection's eviction. Returns the key and whether
+/// the controller takes clipboard traffic on its own relay connection, or `None` when unkeyed.
+async fn identity_handshake(
+    stream: &mut Stream,
+    secure: bool,
+    peer_bulk: bool,
+) -> ResultType<Option<(secretbox::Key, bool)>> {
+    let mut negotiated = None;
     let (sk, pk) = Config::get_key_pair();
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
@@ -304,6 +323,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                 &sk,
             )
             .into(),
+            bulk_relay: peer_bulk,
             ..Default::default()
         });
         timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await??;
@@ -325,8 +345,9 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     advertised
                                 );
                             }
+                            let peer_bulk = pk.bulk_relay;
                             stream.set_negotiated_key(
-                                key,
+                                key.clone(),
                                 false,
                                 &tcp::KxTranscript {
                                     initiator_pk: &pk.asymmetric_value,
@@ -335,6 +356,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     picked: pk.kx_version,
                                 },
                             )?;
+                            negotiated = Some((key, peer_bulk));
                         } else if pk.asymmetric_value.is_empty() {
                             Config::set_key_confirmed(false);
                             log::info!("Force to update pk");
@@ -354,7 +376,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
         }
     }
 
-    Ok(())
+    Ok(negotiated)
 }
 
 pub(crate) async fn accept_connection(

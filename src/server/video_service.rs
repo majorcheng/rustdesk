@@ -65,6 +65,10 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 pub const OPTION_KEY_FRAME: &'static str = "key-frame";
 
+// A key frame this often costs little bandwidth and bounds recovery from a loss the receiver
+// never reports, e.g. when it runs a client too old to ask for one.
+const MAX_FRAMES_WITHOUT_KEY_FRAME: u32 = 600;
+
 mod static_refresh;
 
 #[cfg(windows)]
@@ -736,6 +740,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut first_frame = true;
     // Set once the encoder emits its first packet; until then it may legitimately return nothing.
     let mut encoder_warmed_up = false;
+    let mut frames_since_key_frame = 0u32;
     let capture_width = c.width;
     let capture_height = c.height;
     let mut static_refresh = static_refresh::StaticRefresh::new(
@@ -769,6 +774,14 @@ fn run(vs: VideoService) -> ResultType<()> {
             if !key_frame_requested {
                 sp.set_option_bool(OPTION_REFRESH, true);
             }
+            frames_since_key_frame = 0;
+        } else if frames_since_key_frame >= MAX_FRAMES_WITHOUT_KEY_FRAME {
+            frames_since_key_frame = 0;
+            if !encoder.request_key_frame() {
+                sp.set_option_bool(OPTION_REFRESH, true);
+            }
+        } else {
+            frames_since_key_frame += 1;
         }
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;

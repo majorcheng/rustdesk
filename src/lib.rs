@@ -77,6 +77,7 @@ pub mod privacy_mode;
 #[cfg(windows)]
 pub mod virtual_display_manager;
 
+mod bulk_stream;
 mod kcp_stream;
 mod quic_relay;
 mod relay_datagram;

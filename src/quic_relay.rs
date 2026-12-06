@@ -13,6 +13,7 @@ use hbb_common::{
     bytes::Bytes,
     bytes_codec::BytesCodec,
     log,
+    rendezvous_proto::RendezvousMessage,
     tcp::{DynTcpStream, FramedStream},
     tokio::{self, time::Duration},
     tokio_util, ResultType, Stream,
@@ -32,7 +33,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -246,9 +247,62 @@ fn client_config(pin: [u8; 32]) -> ResultType<ClientConfig> {
 pub struct QuicRelayTransport {
     connection: Connection,
     _endpoint: quinn::Endpoint,
+    /// The relay, and what it takes to reach it again for a second connection.
+    relay_addr: SocketAddr,
+    pin: [u8; 32],
+    connect_timeout: Duration,
+    /// The relay request the session stream carried, replayed on a second connection so the
+    /// relay pairs it with the peer's matching one. `None` before it is sent.
+    request: Mutex<Option<RendezvousMessage>>,
 }
 
+/// Suffix the session uuid carries on the bulk connection. Both ends derive it the same way, so
+/// the relay sees a pair of its own and needs no notion of a session's second connection.
+const BULK_UUID_SUFFIX: &str = "_b";
+
 impl QuicRelayTransport {
+    /// Whether this session may move bulk traffic onto a connection of its own.
+    ///
+    /// Bot sessions are excluded: their token signs the session uuid, so the relay rejects a
+    /// connection carrying any other uuid -- and closes the whole connection with it.
+    pub fn supports_bulk(&self) -> bool {
+        !self.is_bot_session()
+    }
+
+    fn is_bot_session(&self) -> bool {
+        self.request.lock().map_or(false, |request| {
+            request
+                .as_ref()
+                .is_some_and(|request| !request.request_relay().token.is_empty())
+        })
+    }
+
+    /// Record the request the session stream is about to carry, so a further stream can send
+    /// the same one.
+    pub fn set_request(&self, request: RendezvousMessage) {
+        if let Ok(mut slot) = self.request.lock() {
+            *slot = Some(request);
+        }
+    }
+
+    /// Open a second relay connection and send the recorded request on it, for bulk traffic.
+    ///
+    /// The request is what pairs it: the relay waits for two legs presenting the same `uuid`,
+    /// and the peer opens its own at the same point in its handshake. The suffix keeps that pair
+    /// apart from the session's own, which is already waiting on the same relay.
+    pub async fn open_connection(self: &Arc<Self>) -> ResultType<Stream> {
+        let mut request = self
+            .request
+            .lock()
+            .ok()
+            .and_then(|request| request.clone())
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("relay request not recorded"))?;
+        request.mut_request_relay().uuid.push_str(BULK_UUID_SUFFIX);
+        let (mut stream, _) = connect(self.relay_addr, self.pin, self.connect_timeout).await?;
+        stream.send(&request).await?;
+        Ok(stream)
+    }
+
     /// Send one datagram, e.g. a media shard. Errors are recoverable per call.
     pub fn send_datagram(&self, bytes: Bytes) -> Result<(), SendDatagramError> {
         self.connection.send_datagram(bytes)
@@ -363,10 +417,14 @@ pub async fn connect(
     })
     .await
     .map_err(|_| hbb_common::anyhow::anyhow!("QUIC relay connect timed out"))??;
-    let local_addr = endpoint.local_addr().ok();
+    let local_addr = endpoint.local_addr().ok().unwrap_or(addr);
     let transport = Arc::new(QuicRelayTransport {
         connection: connection.clone(),
         _endpoint: endpoint,
+        relay_addr: addr,
+        pin,
+        connect_timeout: timeout,
+        request: Mutex::new(None),
     });
     let io = QuicIo {
         transport: transport.clone(),
@@ -375,7 +433,7 @@ pub async fn connect(
     };
     let framed = FramedStream(
         tokio_util::codec::Framed::new(DynTcpStream(Box::new(io)), BytesCodec::new()),
-        local_addr.unwrap_or_else(|| addr),
+        local_addr,
         None,
         0,
     );
@@ -435,6 +493,7 @@ pub async fn connect_relay(
             .copied()
             .ok_or_else(|| anyhow!("no address for {}", target))?;
         let (mut stream, transport) = connect(addr, pin, timeout).await?;
+        transport.set_request(request.clone());
         stream.send(request).await?;
         let media = crate::relay_media::spawn(transport, stream.local_addr());
         Ok::<_, hbb_common::anyhow::Error>((stream, media))

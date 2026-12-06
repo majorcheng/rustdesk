@@ -81,6 +81,10 @@ pub struct Remote<T: InvokeUiSession> {
     voice_call_request_timestamp: Option<NonZeroI64>,
     read_jobs: Vec<fs::TransferJob>,
     write_jobs: Vec<fs::TransferJob>,
+    /// The session loop's end of the clipboard stream, when one is open.
+    bulk_sink: Option<crate::bulk_stream::Sink>,
+    /// What the clipboard stream's pump posts back, until the stream ends.
+    bulk_events: Option<mpsc::UnboundedReceiver<crate::bulk_stream::Event>>,
     remove_jobs: HashMap<i32, RemoveJob>,
     timer: crate::RustDeskInterval,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
@@ -136,6 +140,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sender,
             read_jobs: Vec::new(),
             write_jobs: Vec::new(),
+            bulk_sink: None,
+            bulk_events: None,
             remove_jobs: Default::default(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
@@ -294,15 +300,26 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut _media_tx = None;
                 // Keep `media_path` alive for the whole loop: it owns the quinn Endpoint,
                 // which closes all QUIC streams when dropped.
-                let (media_path, mut rx_media) =
+                let (media_path, mut rx_media, mut rx_message) =
                     match crate::relay_media::take_incoming(peer.local_addr()) {
-                        Some((rx, path)) => (Some(path), rx),
+                        Some((rx, messages, path)) => (Some(path), rx, messages),
                         None => {
                             let (tx, rx) = hbb_common::tokio::sync::mpsc::channel(1);
-                            _media_tx = Some(tx);
-                            (None, rx)
+                            let (tx_message, messages) = hbb_common::tokio::sync::mpsc::channel(1);
+                            _media_tx = Some((tx, tx_message));
+                            (None, rx, messages)
                         }
                     };
+                // Opened during the handshake on a relay connection of its own; the controlled
+                // side offers it before the session starts, so nothing has to be re-routed later.
+                // Its pump owns the stream, so neither a slow peer nor a stalled write reaches
+                // this loop.
+                if let Some(pump) =
+                    crate::bulk_stream::take(peer.local_addr()).map(crate::bulk_stream::spawn)
+                {
+                    self.bulk_sink = Some(pump.sink);
+                    self.bulk_events = Some(pump.events);
+                }
                 // The label set above can only say "Relay"; a relay leg that is muxing media
                 // datagrams runs over QUIC, and the session tab should name it that.
                 if !direct && media_path.is_some() {
@@ -311,7 +328,30 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 loop {
                     tokio::select! {
-                        res = peer.next() => {
+                        res = async {
+                            loop {
+                                match self.bulk_events.as_mut() {
+                                    Some(events) => {
+                                        let event = tokio::select! {
+                                            res = peer.next() => break res,
+                                            event = events.recv() => event,
+                                        };
+                                        match event {
+                                            Some(crate::bulk_stream::Event::Data(bytes)) => {
+                                                break Some(Ok(bytes))
+                                            }
+                                            // The pump is gone; the session stream carries the
+                                            // clipboard from here on, as it does without one.
+                                            _ => {
+                                                self.bulk_events = None;
+                                                self.bulk_sink = None;
+                                            }
+                                        }
+                                    }
+                                    None => break peer.next().await,
+                                }
+                            }
+                        } => {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
@@ -325,7 +365,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                        // A reliable stream delivers every byte, so it never
+                                        // reports a hole in the media sequence.
+                                        if !self.handle_msg_from_peer(bytes, 0, &mut peer).await {
                                             break
                                         }
                                     }
@@ -341,15 +383,23 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                         }
-                        Some(bytes) = rx_media.recv() => {
+                        Some(frame) = rx_media.recv() => {
                             last_recv_time = Instant::now();
                             if !received {
                                 received = true;
                                 self.handler.update_received(true);
                             }
-                            self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                            if !self.handle_msg_from_peer(&bytes, &mut peer).await {
+                            self.data_count.fetch_add(frame.payload.len(), Ordering::Relaxed);
+                            if !self.handle_msg_from_peer(&frame.payload, frame.gap, &mut peer).await {
                                 break
+                            }
+                        }
+                        Some(bytes) = rx_message.recv() => {
+                            last_recv_time = Instant::now();
+                            if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                                if let Some(message::Union::CursorPosition(cp)) = msg.union {
+                                    self.handler.set_cursor_position(cp);
+                                }
                             }
                         }
                         d = self.receiver.recv() => {
@@ -368,14 +418,19 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
-                            if !self.read_jobs.is_empty() {
-                                if let Err(err) = fs::handle_read_jobs(&mut self.read_jobs, &mut peer).await {
+                            let has_room = self.bulk_sink.as_ref().map_or(true, |sink| sink.has_room());
+                            if self.read_jobs.is_empty() {
+                                self.timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
+                            } else if has_room {
+                                let mut file_out = crate::bulk_stream::Out {
+                                    sink: self.bulk_sink.as_ref(),
+                                    stream: &mut peer,
+                                };
+                                if let Err(err) = fs::handle_read_jobs(&mut self.read_jobs, &mut file_out).await {
                                     self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
                                     break;
                                 }
                                 self.update_jobs_status();
-                            } else {
-                                self.timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                             }
                         }
                         _ = status_timer.tick() => {
@@ -575,7 +630,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.initial_clipboard_pending = false;
                         }
                         let msg = crate::clipboard_file::clip_2_msg(clip);
-                        allow_err!(peer.send(&msg).await);
+                        allow_err!(self.send_msg(peer, &msg).await);
                     }
                 }
             },
@@ -702,6 +757,20 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    /// Send on the connection that carries the message: clipboard traffic takes its own relay
+    /// connection when one is open, everything else stays on the session connection. Bulk traffic
+    /// is only queued, never written here, since a transfer that had to wait for flow control
+    /// would stop this loop from reading video and input.
+    async fn send_msg(&mut self, peer: &mut Stream, msg: &Message) -> hbb_common::ResultType<()> {
+        if crate::bulk_stream::is_clipboard(msg) {
+            if let Some(clip) = self.bulk_sink.as_ref() {
+                clip.send(msg);
+                return Ok(());
+            }
+        }
+        peer.send(msg).await
+    }
+
     async fn send_close_reason(&mut self, peer: &mut Stream, reason: &str) {
         if self.sent_close_reason {
             return;
@@ -759,7 +828,10 @@ impl<T: InvokeUiSession> Remote<T> {
     // Capture after readiness so changes during the read can invalidate the snapshot.
     // A separate task keeps a stalled backend from blocking the connection loop.
     #[cfg(target_os = "linux")]
-    fn spawn_initial_clipboard_read_after_ready(&self, read_clipboard: impl FnOnce() + Send + 'static) {
+    fn spawn_initial_clipboard_read_after_ready(
+        &self,
+        read_clipboard: impl FnOnce() + Send + 'static,
+    ) {
         // Initial-sync wait budget, not a protocol-defined startup deadline.
         const CLIPBOARD_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -850,7 +922,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     return true;
                 }
                 if let Some(msg) = msg {
-                    allow_err!(peer.send(&msg).await);
+                    allow_err!(self.send_msg(peer, &msg).await);
                 }
             }
             Data::Message(msg) => {
@@ -908,7 +980,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     },
                     _ => {}
                 }
-                allow_err!(peer.send(&msg).await);
+                allow_err!(self.send_msg(peer, &msg).await);
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
                 log::info!("send files, is remote {}", is_remote);
@@ -1754,7 +1826,12 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+    async fn handle_msg_from_peer(
+        &mut self,
+        data: &[u8],
+        media_gap: u64,
+        peer: &mut Stream,
+    ) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
@@ -1781,6 +1858,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             .send(MediaData::VideoFrame(Box::new(vf)))
                             .ok();
                     } else {
+                        if media_gap > 0 {
+                            // The frame this one references never arrived, so decoding it
+                            // paints colour blocks instead of reporting an error. Drop the
+                            // queue and let the decoder thread ask for a key frame.
+                            *thread.discard_queue.write().unwrap() = true;
+                        }
                         let video_queue = thread.video_queue.read().unwrap();
                         if video_queue.force_push(vf).is_some() {
                             drop(video_queue);
@@ -2943,7 +3026,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
 
                 for msg in out_msgs.into_iter() {
-                    allow_err!(_peer.send(&msg).await);
+                    allow_err!(self.send_msg(_peer, &msg).await);
                 }
             }
         }

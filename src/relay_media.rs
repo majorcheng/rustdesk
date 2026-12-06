@@ -21,7 +21,7 @@ use hbb_common::{
 use quinn::SendDatagramError;
 
 use crate::quic_relay::QuicRelayTransport;
-use crate::relay_datagram::{self, Frame, Reassembler, MIN_USABLE_MTU};
+use crate::relay_datagram::{self, Complete, Frame, Reassembler, MIN_USABLE_MTU};
 
 /// Wait between probes. Short enough to settle before the first frame, long enough not to
 /// crowd the reliable stream's handshake.
@@ -39,6 +39,9 @@ const LOSS_WINDOW: Duration = Duration::from_secs(1);
 /// Frames waiting for the message loop. A full queue drops the newest frame instead of
 /// growing, which is what a live stream wants: buffering only adds latency.
 const QUEUE_FRAMES: usize = 32;
+/// Meant for state the peer refreshes continuously, so the queue only has to cover the gap
+/// between two ticks of the io_loop.
+const QUEUE_MESSAGES: usize = 8;
 
 /// Reassembled media frames waiting for the connection's message loop.
 ///
@@ -46,21 +49,44 @@ const QUEUE_FRAMES: usize = 32;
 /// connection. The `Arc<MediaPath>` is kept here so the `quinn::Endpoint` inside it is not
 /// dropped before the io_loop has a chance to call `take_incoming`. An entry is taken once
 /// and dropped when the io_loop exits, closing the QUIC connection cleanly.
-static INCOMING: Mutex<Option<HashMap<SocketAddr, (mpsc::Receiver<Vec<u8>>, Arc<MediaPath>)>>> =
-    Mutex::new(None);
+type Incoming = (
+    mpsc::Receiver<Complete>,
+    mpsc::Receiver<Vec<u8>>,
+    Arc<MediaPath>,
+);
+static INCOMING: Mutex<Option<HashMap<SocketAddr, Incoming>>> = Mutex::new(None);
 
 /// Hand a connection's reassembled media frames and its keep-alive handle to the message
 /// loop. Returns `None` when the connection has no media channel.
-pub fn take_incoming(key: SocketAddr) -> Option<(mpsc::Receiver<Vec<u8>>, Arc<MediaPath>)> {
+pub fn take_incoming(
+    key: SocketAddr,
+) -> Option<(
+    mpsc::Receiver<Complete>,
+    mpsc::Receiver<Vec<u8>>,
+    Arc<MediaPath>,
+)> {
     let mut guard = INCOMING.lock().ok()?;
     guard.as_mut()?.remove(&key)
 }
 
-fn register(key: SocketAddr, rx: mpsc::Receiver<Vec<u8>>, path: Arc<MediaPath>) {
+/// The media path of a connection, without taking it. The handshake reads it to open the
+/// clipboard connection beside this one, before the message loop starts; the loop takes it
+/// afterwards.
+pub fn peek(key: SocketAddr) -> Option<Arc<MediaPath>> {
+    let guard = INCOMING.lock().ok()?;
+    guard.as_ref()?.get(&key).map(|(_, _, path)| path.clone())
+}
+
+fn register(
+    key: SocketAddr,
+    rx: mpsc::Receiver<Complete>,
+    messages: mpsc::Receiver<Vec<u8>>,
+    path: Arc<MediaPath>,
+) {
     if let Ok(mut guard) = INCOMING.lock() {
         guard
             .get_or_insert_with(HashMap::new)
-            .insert(key, (rx, path));
+            .insert(key, (rx, messages, path));
     }
 }
 
@@ -87,12 +113,22 @@ pub struct MediaPath {
     too_large: AtomicU64,
     /// Datagrams lost for another reason.
     failed: AtomicU64,
+    /// Frames that never reached the message loop, carried to the next frame so its hole
+    /// still reaches the receiver.
+    pending_gap: AtomicU64,
     /// Loss sampling state: when the last window started, and the counters it started at.
     loss: Mutex<Option<(Instant, u64, u64)>>,
-    incoming: mpsc::Sender<Vec<u8>>,
+    incoming: mpsc::Sender<Complete>,
+    /// Whole messages waiting for the message loop, sent and received on this same channel.
+    messages: mpsc::Sender<Vec<u8>>,
 }
 
 impl MediaPath {
+    /// The QUIC connection this path belongs to.
+    pub fn transport(&self) -> &Arc<QuicRelayTransport> {
+        &self.transport
+    }
+
     /// Negotiated datagram size, once the peer has answered a probe.
     pub fn mtu(&self) -> Option<usize> {
         match self.mtu.load(Ordering::Relaxed) {
@@ -151,6 +187,19 @@ impl MediaPath {
         Ok(())
     }
 
+    /// Send one small message as a single datagram, bypassing the reliable stream.
+    ///
+    /// Returns false when the path cannot carry it, so the caller can fall back to the
+    /// stream; a message lost here is superseded by the next one, so this never retries.
+    pub fn send_message(&self, payload: &[u8]) -> bool {
+        if self.mtu().is_none() {
+            return false;
+        }
+        self.transport
+            .send_datagram(Bytes::from(relay_datagram::encode_message(payload)))
+            .is_ok()
+    }
+
     /// Share of packets the path lost since the previous sample, at most once a second.
     ///
     /// `None` until a window has passed, so a caller never acts on a rate taken over a
@@ -201,6 +250,7 @@ impl MediaPath {
 /// media frames it receives.
 pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPath> {
     let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+    let (messages_tx, messages_rx) = mpsc::channel(QUEUE_MESSAGES);
     let path = Arc::new(MediaPath {
         transport,
         mtu: AtomicUsize::new(0),
@@ -209,15 +259,17 @@ pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPa
         datagrams: AtomicU64::new(0),
         too_large: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        pending_gap: AtomicU64::new(0),
         loss: Mutex::new(None),
         incoming: tx,
+        messages: messages_tx,
     });
     log::info!(
         "Media channel started for {}, local datagram size {:?}",
         key,
         path.transport.max_datagram_size()
     );
-    register(key, rx, path.clone());
+    register(key, rx, messages_rx, path.clone());
     let task = path.clone();
     tokio::spawn(async move {
         run(task).await;
@@ -294,14 +346,25 @@ async fn run(path: Arc<MediaPath>) {
                         log::info!("Peer refused media datagrams, staying on the reliable stream");
                         return;
                     }
+                    Some(Frame::Message(payload)) => {
+                        // Dropped when the loop is behind: the peer sends this state again on
+                        // its next tick, and the newest value is the only one that matters.
+                        let _ = path.messages.try_send(payload.to_vec());
+                    }
                     Some(Frame::Data(shard)) => {
-                        if let Some(frame) = reassembler.push(shard) {
+                        if let Some(mut frame) = reassembler.push(shard) {
                             if std::mem::replace(&mut first_frame, false) {
-                                log::info!("Media datagram frame reassembled, {} bytes", frame.len());
+                                log::info!("Media datagram frame reassembled, {} bytes", frame.payload.len());
                             }
+                            // A frame dropped here never reaches the loop, so nobody would
+                            // learn of its hole; carry it to the next frame instead.
+                            frame.gap += path.pending_gap.swap(0, Ordering::Relaxed);
                             // A full queue or a gone message loop both mean the same thing
                             // for live media: drop the frame instead of waiting for it.
-                            let _ = path.incoming.try_send(frame);
+                            if let Err(err) = path.incoming.try_send(frame) {
+                                let gap = err.into_inner().gap + 1;
+                                path.pending_gap.fetch_add(gap, Ordering::Relaxed);
+                            }
                         }
                     }
                     None => log::trace!("Unknown media datagram, ignoring"),

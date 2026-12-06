@@ -250,6 +250,20 @@ pub static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
 
+/// Whether a message carries a key frame, the one frame a decoder cannot drop.
+fn is_key_frame(value: &Message) -> bool {
+    use base::message_proto::video_frame::Union::*;
+    let Some(message::Union::VideoFrame(vf)) = &value.union else {
+        return false;
+    };
+    match &vf.union {
+        Some(Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f)) => {
+            f.frames.iter().any(|e| e.key)
+        }
+        _ => false,
+    }
+}
+
 /// Put a video frame on the datagram path when it is active, else on the reliable stream.
 ///
 /// The datagram path never preserves order or retransmits: a frame that does not arrive
@@ -260,7 +274,10 @@ async fn send_video_frame(
     value: &Message,
 ) -> ResultType<()> {
     if let Some(media) = media {
-        if media.mtu().is_some() {
+        // A key frame is split into many more shards than a delta frame, so a single lost shard
+        // drops the whole frame and the peer then discards delta frames until it asks again.
+        // Send it where QUIC retransmits it, even though that costs a round trip.
+        if media.mtu().is_some() && !is_key_frame(value) {
             if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(value) {
                 if media.send_frame(&bytes).is_ok() {
                     return Ok(());
@@ -393,6 +410,10 @@ pub struct Connection<'a> {
     inner: ConnInner,
     display_idx: usize,
     stream: &'a mut Stream,
+    /// The session loop's end of the clipboard stream, when one is open.
+    bulk_sink: Option<crate::bulk_stream::Sink>,
+    /// What the clipboard stream's pump posts back, until the stream ends.
+    bulk_events: Option<hbb_common::tokio::sync::mpsc::UnboundedReceiver<crate::bulk_stream::Event>>,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -527,6 +548,18 @@ impl Subscriber for ConnInner {
 
     #[inline]
     fn send(&mut self, msg: Arc<Message>) {
+        // Cursor position is state that the next update replaces, and it fits one datagram. On
+        // the reliable stream it would wait behind a key frame, which is what makes the remote
+        // cursor stutter while the pointer moves.
+        if let Some(path) = self.quic.as_ref() {
+            if matches!(&msg.union, Some(message::Union::CursorPosition(_))) {
+                if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(&*msg) {
+                    if path.send_message(&bytes) {
+                        return;
+                    }
+                }
+            }
+        }
         // Send SwitchDisplay on the same channel as VideoFrame to avoid send order problems.
         let tx_by_video = match &msg.union {
             Some(message::Union::VideoFrame(_)) => true,
@@ -577,12 +610,13 @@ impl Connection<'_> {
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
+        clip: Option<super::Stream>,
     ) {
         // The admission place stays held while the transport drains, unless a newer
         // connection needs it.
         let is_kcp = meta.is_kcp;
         let (wait_for_close, unauthorized) =
-            Self::_start(addr, &mut stream, id, server, meta, unauthorized).await;
+            Self::_start(addr, &mut stream, id, server, meta, unauthorized, clip).await;
         if wait_for_close {
             // Only the transport is needed here. Session cleanup must not wait for the peer.
             tokio::select! {
@@ -599,6 +633,7 @@ impl Connection<'_> {
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
+        clip: Option<Stream>,
     ) -> (bool, Option<UnauthorizedID>) {
         let super::ConnectionMeta {
             control_permissions,
@@ -631,6 +666,15 @@ impl Connection<'_> {
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;
         });
+        // The pump owns the stream: a clipboard file chunk waits for flow control as long as the
+        // peer takes to read, and this loop blocked there stops sending video and reading input.
+        let (bulk_sink, bulk_events) = match clip {
+            Some(stream) => {
+                let pump = crate::bulk_stream::spawn(stream);
+                (Some(pump.sink), Some(pump.events))
+            }
+            None => (None, None),
+        };
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
@@ -648,6 +692,8 @@ impl Connection<'_> {
             // with the primary index returned with the refreshed display snapshot.
             display_idx: 0,
             stream,
+            bulk_sink,
+            bulk_events,
             server,
             hash,
             read_jobs: Vec::new(),
@@ -1022,7 +1068,7 @@ impl Connection<'_> {
                                     );
                                 }
                                 _ => {
-                                    allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
+                                    allow_err!(conn.send_msg(&clip_2_msg(clip)).await);
                                 }
                             }
                         }
@@ -1109,7 +1155,30 @@ impl Connection<'_> {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                res = async {
+                    loop {
+                        match conn.bulk_events.as_mut() {
+                            Some(events) => {
+                                let event = tokio::select! {
+                                    res = conn.stream.next() => break res,
+                                    event = events.recv() => event,
+                                };
+                                match event {
+                                    Some(crate::bulk_stream::Event::Data(bytes)) => {
+                                        break Some(Ok(bytes))
+                                    }
+                                    // The pump is gone; the session stream carries the clipboard
+                                    // from here on, as it does without one.
+                                    _ => {
+                                        conn.bulk_events = None;
+                                        conn.bulk_sink = None;
+                                    }
+                                }
+                            }
+                            None => break conn.stream.next().await,
+                        }
+                    }
+                } => {
                     // Every transport ends this stream with None (TCP EOF, WebSocket close, WebRTC
                     // data channel end, KCP end). Ignoring it left the session -- and with it the
                     // privacy mode it owns -- alive until the 30s inactivity timeout, so a peer
@@ -1148,7 +1217,16 @@ impl Connection<'_> {
                 _ = conn.file_timer.tick() => {
                     if !conn.read_jobs.is_empty() {
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
-                        match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream).await {
+                    }
+                    let has_room = conn.bulk_sink.as_ref().map_or(true, |sink| sink.has_room());
+                    if conn.read_jobs.is_empty() {
+                        conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
+                    } else if has_room {
+                        let mut file_out = crate::bulk_stream::Out {
+                            sink: conn.bulk_sink.as_ref(),
+                            stream: &mut conn.stream,
+                        };
+                        match fs::handle_read_jobs(&mut conn.read_jobs, &mut file_out).await {
                             Ok(log) => {
                                 if !log.is_empty() {
                                     conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
@@ -1159,8 +1237,6 @@ impl Connection<'_> {
                                 break;
                             }
                         }
-                    } else {
-                        conn.file_timer = crate::rustdesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
                     }
                 }
                 Ok(conns) = hbbs_rx.recv() => {
@@ -1235,7 +1311,7 @@ impl Connection<'_> {
                         Some(message::Union::MultiClipboards(_multi_clipboards)) => {
                             #[cfg(not(target_os = "ios"))]
                             if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
-                                if let Err(err) = conn.stream.send(&msg_out).await {
+                                if let Err(err) = conn.send_msg(&msg_out).await {
                                     conn.on_close(&err.to_string(), false).await;
                                     break;
                                 }
@@ -1246,7 +1322,7 @@ impl Connection<'_> {
                     }
 
                     let msg: &Message = &msg;
-                    if let Err(err) = conn.stream.send(msg).await {
+                    if let Err(err) = conn.send_msg(msg).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
@@ -1372,9 +1448,49 @@ impl Connection<'_> {
         )
     }
 
+    /// Mouse moves carry only the newest pointer position, so all but the last of a backlog are
+    /// stale. Applying each one costs a global input lock and, on macOS, a GUI queue post, which
+    /// is what lets a flood of moves starve the input thread.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn recv_input(
+        receiver: &std_mpsc::Receiver<MessageInput>,
+        deferred: &mut Option<MessageInput>,
+    ) -> Result<MessageInput, std_mpsc::RecvTimeoutError> {
+        let mut msg = match deferred.take() {
+            Some(msg) => msg,
+            None => receiver.recv_timeout(std::time::Duration::from_millis(500))?,
+        };
+        if !Self::is_absolute_move(&msg) {
+            return Ok(msg);
+        }
+        while let Ok(next) = receiver.try_recv() {
+            if Self::is_absolute_move(&next) {
+                msg = next;
+            } else {
+                // Held back rather than dropped: it arrived after the move being kept.
+                *deferred = Some(next);
+                break;
+            }
+        }
+        Ok(msg)
+    }
+
+    /// A relative move carries a delta, so every one of them must be applied; an absolute move
+    /// carries the position itself and the next one supersedes it.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn is_absolute_move(msg: &MessageInput) -> bool {
+        match msg {
+            MessageInput::Mouse(m) => {
+                m.msg.mask & crate::input::MOUSE_TYPE_MASK == crate::input::MOUSE_TYPE_MOVE
+            }
+            _ => false,
+        }
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
         let mut block_input_mode = false;
+        let mut deferred = None;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1383,7 +1499,7 @@ impl Connection<'_> {
         #[cfg(target_os = "macos")]
         reset_input_ondisconn();
         loop {
-            match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
+            match Self::recv_input(&receiver, &mut deferred) {
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
                         handle_mouse(
@@ -5962,9 +6078,23 @@ impl Connection<'_> {
         }
     }
 
+    /// Send on the connection that carries the message: clipboard traffic takes its own relay
+    /// connection when one is open, everything else stays on the session connection. Bulk traffic
+    /// is only queued, never written here, since a transfer that had to wait for flow control
+    /// would stop this loop from sending video and reading input.
+    async fn send_msg(&mut self, msg: &Message) -> ResultType<()> {
+        if crate::bulk_stream::is_clipboard(msg) {
+            if let Some(clip) = self.bulk_sink.as_ref() {
+                clip.send(msg);
+                return Ok(());
+            }
+        }
+        self.stream.send(msg).await
+    }
+
     #[inline]
     async fn send(&mut self, msg: Message) {
-        allow_err!(self.stream.send(&msg).await);
+        allow_err!(self.send_msg(&msg).await);
     }
 
     pub fn alive_conns() -> Vec<i32> {
@@ -6552,8 +6682,7 @@ impl Connection<'_> {
             } else {
                 // Maybe we should end the connection, because copy&paste files causes everything to wait.
                 allow_err!(
-                    self.stream
-                        .send(&crate::clipboard_file::clip_2_msg(clip))
+                    self.send_msg(&crate::clipboard_file::clip_2_msg(clip))
                         .await
                 );
             }

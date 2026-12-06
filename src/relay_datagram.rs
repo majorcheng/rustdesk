@@ -21,6 +21,8 @@ const KIND_PROBE: u8 = 1;
 const KIND_PROBE_ACK: u8 = 2;
 const KIND_PROBE_NACK: u8 = 3;
 const KIND_DATA: u8 = 4;
+/// A single message that fits one datagram, for state a lost copy simply supersedes.
+const KIND_MESSAGE: u8 = 5;
 
 /// Most data shards one group may carry. 16 keeps the header overhead near 3% at
 /// 1200-byte datagrams while staying inside the two-parity budget below.
@@ -53,6 +55,9 @@ pub enum Frame<'a> {
     },
     ProbeNack,
     Data(Shard<'a>),
+    /// A whole message in one datagram: small, ordered only against itself, and useless
+    /// once the peer has a newer one.
+    Message(&'a [u8]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +95,13 @@ pub fn encode_probe_nack() -> Vec<u8> {
     vec![VERSION, KIND_PROBE_NACK]
 }
 
+pub fn encode_message(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 2);
+    out.extend_from_slice(&[VERSION, KIND_MESSAGE]);
+    out.extend_from_slice(payload);
+    out
+}
+
 pub fn parse(buf: &[u8]) -> Option<Frame<'_>> {
     let (&version, rest) = buf.split_first()?;
     if version != VERSION {
@@ -106,6 +118,7 @@ pub fn parse(buf: &[u8]) -> Option<Frame<'_>> {
             })
         }
         KIND_PROBE_NACK => Some(Frame::ProbeNack),
+        KIND_MESSAGE if !rest.is_empty() => Some(Frame::Message(rest)),
         KIND_DATA => {
             let frame_id = u64::from_be_bytes(rest.get(0..8)?.try_into().ok()?);
             let group_seq = u32::from_be_bytes(rest.get(8..12)?.try_into().ok()?);
@@ -303,8 +316,20 @@ struct Partial {
     total_len: usize,
 }
 
+/// A media frame rebuilt from its shards.
+pub struct Complete {
+    /// Frame id from the wire. The sender numbers the frames it publishes, so a break in
+    /// the sequence is a frame that never arrived.
+    pub id: u64,
+    /// Frames the sender published between the previous frame delivered here and this one
+    /// that never arrived. Frames delivered out of order are not counted: their id is
+    /// already below `finished`, so their shards are dropped as stale instead.
+    pub gap: u64,
+    pub payload: Vec<u8>,
+}
+
 impl Reassembler {
-    pub fn push(&mut self, shard: Shard<'_>) -> Option<Vec<u8>> {
+    pub fn push(&mut self, shard: Shard<'_>) -> Option<Complete> {
         self.shards += 1;
         if shard.frame_id <= self.finished {
             return None;
@@ -379,7 +404,7 @@ impl Reassembler {
         Some(out)
     }
 
-    fn take_frame(&mut self, shard: Shard<'_>, chunk: Vec<u8>) -> Option<Vec<u8>> {
+    fn take_frame(&mut self, shard: Shard<'_>, chunk: Vec<u8>) -> Option<Complete> {
         let partial = self
             .frames
             .entry(shard.frame_id)
@@ -405,12 +430,17 @@ impl Reassembler {
         if payload.len() != partial.total_len {
             return None;
         }
+        let gap = shard.frame_id - self.finished - 1;
         self.finished = shard.frame_id;
         self.completed += 1;
         // Frames older than this one can never complete now, and their shards would
         // otherwise sit in the maps for the rest of the session.
         self.drop_before(self.finished);
-        Some(payload)
+        Some(Complete {
+            id: shard.frame_id,
+            gap,
+            payload,
+        })
     }
 
     fn drop_before(&mut self, finished: u64) {
@@ -582,7 +612,7 @@ mod tests {
             .filter(|s| !drop_indexes.contains(&s.index))
         {
             if let Some(frame) = r.push(shard) {
-                return Some(frame);
+                return Some(frame.payload);
             }
         }
         None
@@ -672,12 +702,24 @@ mod tests {
         for shard in parsed(&later) {
             released = released.or(r.push(shard));
         }
-        assert_eq!(released.as_deref(), Some(&payload[..]));
+        let released = released.as_ref().expect("frame 2 completes");
+        assert_eq!(released.payload, payload);
+        // The frame that could not be rebuilt is reported as lost, not as delivered, and
+        // the hole is visible to the receiver instead of silently breaking the decoder.
+        assert_eq!(released.gap, 1);
+        assert_eq!(released.id, 2);
         assert!(r.groups.is_empty());
         assert!(r.frames.is_empty());
         assert_eq!(r.completed, 1);
         // The frame that could not be rebuilt is reported as lost, not as delivered.
         assert_eq!(r.abandoned, 1);
+        // A frame that follows a delivered one reports no hole.
+        let next = shard_payload(3, &payload, MTU);
+        let mut delivered = None;
+        for shard in parsed(&next) {
+            delivered = delivered.or(r.push(shard));
+        }
+        assert_eq!(delivered.expect("frame 3 completes").gap, 0);
     }
 
     #[test]

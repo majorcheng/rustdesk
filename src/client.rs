@@ -1704,6 +1704,7 @@ impl Client {
                 let bytes = res?;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::SignedId(si)) = msg_in.union {
+                        let peer_bulk = si.bulk_relay;
                         if let Ok((id, their_pk_b, signed_fp, kx_version)) =
                             decode_id_pk_dtls(&si.id, &sign_pk)
                         {
@@ -1734,9 +1735,13 @@ impl Client {
                                     asymmetric_value: asymmetric_value.clone(),
                                     symmetric_value,
                                     kx_version: picked,
+                                    bulk_relay: crate::bulk_stream::supported(
+                                        crate::relay_media::peek(conn.local_addr()).as_ref(),
+                                    ),
                                     ..Default::default()
                                 });
                                 timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
+                                let clip_key = key.clone();
                                 conn.set_negotiated_key(
                                     key,
                                     true,
@@ -1747,6 +1752,12 @@ impl Client {
                                         picked,
                                     },
                                 )?;
+                                crate::bulk_stream::open_controller(
+                                    conn,
+                                    &clip_key,
+                                    peer_bulk,
+                                )
+                                .await;
                             } else {
                                 if is_webrtc {
                                     bail!("WebRTC handshake id mismatch (possible MITM)");
@@ -4012,6 +4023,11 @@ pub enum MediaData {
 
 pub type MediaSender = mpsc::Sender<MediaData>;
 
+/// How often a decoder that is dropping delta frames re-asks for a key frame. A key frame
+/// split across datagrams is dropped whole when one shard is missing, so one request is not
+/// enough: `discard_queue` stays set until a key frame arrives, and nothing else would re-ask.
+const KEY_FRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Start video thread.
 ///
 /// # Arguments
@@ -4042,6 +4058,8 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut last_key_frame_request: Option<std::time::Instant> = None;
+        let mut reset_format: Option<CodecFormat> = None;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
@@ -4049,11 +4067,31 @@ pub fn start_video_thread<F, T>(
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
                                 *discard_queue.write().unwrap() = false;
+                                last_key_frame_request = None;
                                 *vf
                             }
                             MediaData::VideoQueue => {
                                 if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    if discard_queue.read().unwrap().clone() {
+                                    let discarding = *discard_queue.read().unwrap();
+                                    if discarding {
+                                        let now = std::time::Instant::now();
+                                        let due = last_key_frame_request
+                                            .map_or(true, |t| now.duration_since(t) >= KEY_FRAME_RETRY);
+                                        let supported = session
+                                            .lc
+                                            .read()
+                                            .unwrap()
+                                            .is_key_frame_request_supported();
+                                        if due && supported {
+                                            if last_key_frame_request.is_none() {
+                                                log::info!(
+                                                    "Discarding video frames of display #{}, re-requested a key frame",
+                                                    vf.display
+                                                );
+                                            }
+                                            last_key_frame_request = Some(now);
+                                            session.request_key_frame(vf.display as _);
+                                        }
                                         continue;
                                     }
                                     vf
@@ -4083,6 +4121,13 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
+                            // The peer switches codec on its own once a decoder is reported
+                            // unsupported; without this the old decoder keeps failing until a
+                            // manual refresh rebuilds it.
+                            if format_changed && reset_format != Some(format) {
+                                reset_format = Some(format);
+                                handler.reset(Some(format));
+                            }
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
                                     video_callback(
@@ -4121,7 +4166,16 @@ pub fn start_video_thread<F, T>(
                                     //
                                     // to-do: fix the error
                                     log::error!("handle video frame error, {}", e);
-                                    session.request_key_frame(display as _);
+                                    // A damaged reference frame makes every following frame fail
+                                    // to decode. Throttle the request, or the sender gets one per
+                                    // decoded frame and spends the link on key frames.
+                                    let now = std::time::Instant::now();
+                                    if last_key_frame_request
+                                        .map_or(true, |t| now.duration_since(t) >= KEY_FRAME_RETRY)
+                                    {
+                                        last_key_frame_request = Some(now);
+                                        session.request_key_frame(display as _);
+                                    }
                                 }
                                 _ => {}
                             }

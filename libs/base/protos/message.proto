@@ -718,9 +718,16 @@ message PublicKey {
   // The key exchange version the controller picked, the highest both sides speak; absent,
   // i.e. 0, is the original scheme.
   uint32 kx_version = 3;
+  // The controller moves clipboard traffic onto its own relay connection when the controlled
+  // side allows it.
+  bool bulk_relay = 4;
 }
 
-message SignedId { bytes id = 1; }
+message SignedId {
+  bytes id = 1;
+  // The controlled side accepts clipboard traffic on its own relay connection.
+  bool bulk_relay = 2;
+}
 
 message AudioFormat {
   uint32 sample_rate = 1;
