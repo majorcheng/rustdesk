@@ -191,13 +191,22 @@ fn shard_chunk(
     chunks: u16,
     mtu: usize,
 ) -> Vec<Vec<u8>> {
-    let shard_len = shard_capacity(mtu);
+    let capacity = shard_capacity(mtu).max(1);
     // Only the shards this chunk's bytes reach are sent; a short last chunk would
     // otherwise pad a whole group of zeroes onto the wire.
     let count = chunk
         .len()
-        .div_ceil(shard_len)
+        .div_ceil(capacity)
         .clamp(1, SHARD_COUNT as usize);
+    // A frame that fits one group sizes its shards to the bytes it carries, so a small
+    // frame costs short datagrams instead of full-size ones padded with zeroes. A frame
+    // over several groups keeps full-size shards, which keeps its length bound a single
+    // number and wastes at most one shard on its last chunk.
+    let shard_len = if chunks == 1 {
+        chunk.len().div_ceil(count).clamp(1, capacity)
+    } else {
+        capacity
+    };
     let mut data = vec![0u8; shard_len * count];
     let copy = chunk.len().min(data.len());
     data[..copy].copy_from_slice(&chunk[..copy]);
@@ -281,6 +290,12 @@ pub struct Reassembler {
     frames: HashMap<u64, Partial>,
     /// Highest frame id already delivered, so late shards are dropped instead of buffered.
     finished: u64,
+    /// Frames rebuilt in full since a caller last read this.
+    pub completed: u64,
+    /// Frames given up on because too much of them was lost.
+    pub abandoned: u64,
+    /// Shards received, counted before any decision is made about them.
+    pub shards: u64,
 }
 
 struct Partial {
@@ -290,15 +305,14 @@ struct Partial {
 
 impl Reassembler {
     pub fn push(&mut self, shard: Shard<'_>) -> Option<Vec<u8>> {
+        self.shards += 1;
         if shard.frame_id <= self.finished {
             return None;
         }
         // A frame far behind the last completed one can never be useful any more; retire
         // it so a run of lost frames does not keep its shards for the whole session.
         if shard.frame_id - self.finished > MAX_FRAME_WINDOW {
-            let oldest = shard.frame_id - MAX_FRAME_WINDOW;
-            self.frames.retain(|id, _| *id >= oldest);
-            self.groups.retain(|(id, _), _| *id >= oldest);
+            self.drop_before(shard.frame_id - MAX_FRAME_WINDOW - 1);
         }
         let key = (shard.frame_id, shard.group_seq);
         let len = shard.payload.len();
@@ -330,8 +344,10 @@ impl Reassembler {
     }
 
     fn abandon(&mut self, frame_id: u64) {
+        if self.frames.remove(&frame_id).is_some() {
+            self.abandoned += 1;
+        }
         self.groups.retain(|(id, _), _| *id != frame_id);
-        self.frames.remove(&frame_id);
     }
 
     fn solve(&mut self, key: (u64, u32), shard: Shard<'_>) -> Option<Vec<u8>> {
@@ -390,6 +406,7 @@ impl Reassembler {
             return None;
         }
         self.finished = shard.frame_id;
+        self.completed += 1;
         // Frames older than this one can never complete now, and their shards would
         // otherwise sit in the maps for the rest of the session.
         self.drop_before(self.finished);
@@ -397,8 +414,28 @@ impl Reassembler {
     }
 
     fn drop_before(&mut self, finished: u64) {
-        self.frames.retain(|id, _| *id > finished);
-        self.groups.retain(|(id, _), _| *id > finished);
+        // A frame removed here never completed, so it counts as lost; an id can appear in
+        // both maps, and must still count once.
+        let mut stale: Vec<u64> = Vec::new();
+        self.groups.retain(|(id, _), _| {
+            if *id > finished {
+                return true;
+            }
+            if !stale.contains(id) {
+                stale.push(*id);
+            }
+            false
+        });
+        self.frames.retain(|id, _| {
+            if *id > finished {
+                return true;
+            }
+            if !stale.contains(id) {
+                stale.push(*id);
+            }
+            false
+        });
+        self.abandoned += stale.len() as u64;
     }
 }
 
@@ -598,6 +635,15 @@ mod tests {
     }
 
     #[test]
+    fn short_frame_costs_short_datagrams() {
+        let payload = payload_of(300);
+        let bufs = frames(&payload);
+        assert_eq!(bufs.len(), 3);
+        assert!(bufs.iter().all(|buf| buf.len() == DATA_HEADER + 300));
+        assert_eq!(run(&payload, &[]).as_deref(), Some(&payload[..]));
+    }
+
+    #[test]
     fn short_frame_uses_few_datagrams() {
         // A 1080p P frame at Balanced quality is about 5.8 KB: five data shards carry it,
         // not a full group of sixteen.
@@ -629,6 +675,9 @@ mod tests {
         assert_eq!(released.as_deref(), Some(&payload[..]));
         assert!(r.groups.is_empty());
         assert!(r.frames.is_empty());
+        assert_eq!(r.completed, 1);
+        // The frame that could not be rebuilt is reported as lost, not as delivered.
+        assert_eq!(r.abandoned, 1);
     }
 
     #[test]
@@ -641,6 +690,7 @@ mod tests {
             assert!(r.push(first).is_none());
         }
         assert!(r.groups.len() <= MAX_FRAME_WINDOW as usize + 1);
+        assert!(r.abandoned >= 1);
     }
 
     #[test]
