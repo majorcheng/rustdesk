@@ -2,8 +2,10 @@
 //!
 //! A media frame is split into chunks, each chunk into shards across QUIC DATAGRAM
 //! frames, and each shard group carries two Reed-Solomon parity shards so losing a couple
-//! of datagrams does not cost the frame. The datagrams travel end to end: the relay
-//! forwards them between the paired peers and never reassembles them itself.
+//! of datagrams does not cost the frame. A group only uses the shards its bytes reach, so
+//! a small frame costs a few datagrams instead of padding a whole group onto the wire. The
+//! datagrams travel end to end: the relay forwards them between the paired peers and never
+//! reassembles them itself.
 //!
 //! Nothing here depends on the protobuf wire format. Support is negotiated by probing the
 //! datagram channel directly, so a peer that does not know this protocol simply never
@@ -11,19 +13,26 @@
 
 use std::collections::HashMap;
 
-/// Bumped when the frame layout changes in a way older peers cannot skip.
-const VERSION: u8 = 1;
+/// Bumped when the frame layout changes in a way older peers cannot skip. A peer of
+/// another version ignores the probe, so both sides stay on the reliable stream.
+const VERSION: u8 = 2;
 
 const KIND_PROBE: u8 = 1;
 const KIND_PROBE_ACK: u8 = 2;
 const KIND_PROBE_NACK: u8 = 3;
 const KIND_DATA: u8 = 4;
 
-/// Data shards per group. 16 keeps the header overhead near 3% at 1200-byte datagrams
-/// while staying inside the two-parity budget below.
+/// Most data shards one group may carry. 16 keeps the header overhead near 3% at
+/// 1200-byte datagrams while staying inside the two-parity budget below.
 const SHARD_COUNT: u8 = 16;
 /// Parity shards per group. Two recovers any two lost shards of the group.
 const PARITY_COUNT: u8 = 2;
+
+/// Frames kept behind the last frame that completed. Anything further back can no longer
+/// arrive in time for the live stream, and keeping it would grow the maps without bound.
+const MAX_FRAME_WINDOW: u64 = 64;
+/// Most chunks one frame may declare, which bounds the buffer a peer can ask for.
+const MAX_CHUNKS: u16 = 256;
 
 /// Smallest end-to-end datagram size worth using; below this a group costs more in
 /// headers than it gains.
@@ -52,8 +61,10 @@ pub struct Shard<'a> {
     pub frame_id: u64,
     /// Which chunk of the frame this shard belongs to.
     pub group_seq: u32,
-    /// `0..SHARD_COUNT` are data shards, `SHARD_COUNT..` are parity shards.
+    /// `0..count` are data shards, `count..count + PARITY_COUNT` are parity shards.
     pub index: u8,
+    /// Data shards in this group; the parity shards follow it.
+    pub count: u8,
     /// Length of the whole frame, before chunking and padding.
     pub total_len: u32,
     /// Length of this chunk, before padding.
@@ -106,17 +117,27 @@ pub fn parse(buf: &[u8]) -> Option<Frame<'_>> {
             let len = u16::from_be_bytes(rest.get(22..24)?.try_into().ok()?) as usize;
             let payload = rest.get(24..24 + len)?;
             let total = count as usize + PARITY_COUNT as usize;
-            if count != SHARD_COUNT
+            if !(1..=SHARD_COUNT).contains(&count)
                 || index as usize >= total
                 || group_seq >= chunks as u32
                 || chunks == 0
+                || chunks > MAX_CHUNKS
             {
+                return None;
+            }
+            // The frame cannot be longer than the shards its chunks could carry; a chunk
+            // may use the full group width even when this one does not.
+            let bound = (chunks as usize)
+                .saturating_mul(SHARD_COUNT as usize)
+                .saturating_mul(len);
+            if total_len as usize > bound {
                 return None;
             }
             Some(Frame::Data(Shard {
                 frame_id,
                 group_seq,
                 index,
+                count,
                 total_len,
                 chunk_len,
                 chunks,
@@ -137,10 +158,11 @@ fn group_capacity(mtu: usize) -> usize {
     shard_capacity(mtu) * SHARD_COUNT as usize
 }
 
-/// Split `payload` into datagram-sized shards, chunked into groups of `SHARD_COUNT`.
+/// Split `payload` into datagram-sized shards, chunked into groups of up to
+/// `SHARD_COUNT` shards.
 ///
-/// Each shard is zero-padded to a whole group, so callers must not depend on datagram
-/// length to recover the payload; `chunk_len` and `total_len` carry the real sizes.
+/// A shard is zero-padded to its group, so callers must not depend on datagram length to
+/// recover the payload; `chunk_len` and `total_len` carry the real sizes.
 pub fn shard_payload(frame_id: u64, payload: &[u8], mtu: usize) -> Vec<Vec<u8>> {
     let capacity = group_capacity(mtu);
     let chunks = payload.len().div_ceil(capacity).max(1);
@@ -170,12 +192,18 @@ fn shard_chunk(
     mtu: usize,
 ) -> Vec<Vec<u8>> {
     let shard_len = shard_capacity(mtu);
-    let mut data = vec![0u8; shard_len * SHARD_COUNT as usize];
+    // Only the shards this chunk's bytes reach are sent; a short last chunk would
+    // otherwise pad a whole group of zeroes onto the wire.
+    let count = chunk
+        .len()
+        .div_ceil(shard_len)
+        .clamp(1, SHARD_COUNT as usize);
+    let mut data = vec![0u8; shard_len * count];
     let copy = chunk.len().min(data.len());
     data[..copy].copy_from_slice(&chunk[..copy]);
 
-    let mut out = Vec::with_capacity(SHARD_COUNT as usize + PARITY_COUNT as usize);
-    for i in 0..SHARD_COUNT as usize {
+    let mut out = Vec::with_capacity(count + PARITY_COUNT as usize);
+    for i in 0..count {
         let piece = &data[i * shard_len..(i + 1) * shard_len];
         out.push(data_frame(
             frame_id,
@@ -184,13 +212,14 @@ fn shard_chunk(
             total_len,
             chunk.len() as u16,
             chunks,
+            count as u8,
             piece,
         ));
     }
     for p in 0..PARITY_COUNT as usize {
         let mut parity = vec![0u8; shard_len];
-        for i in 0..SHARD_COUNT as usize {
-            let coef = gf::pat(SHARD_COUNT as usize + p, i);
+        for i in 0..count {
+            let coef = gf::pat(count + p, i);
             let piece = &data[i * shard_len..(i + 1) * shard_len];
             for (dst, src) in parity.iter_mut().zip(piece) {
                 *dst ^= gf::mul(coef, *src);
@@ -199,16 +228,18 @@ fn shard_chunk(
         out.push(data_frame(
             frame_id,
             group_seq,
-            (SHARD_COUNT as usize + p) as u8,
+            (count + p) as u8,
             total_len,
             chunk.len() as u16,
             chunks,
+            count as u8,
             &parity,
         ));
     }
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn data_frame(
     frame_id: u64,
     group_seq: u32,
@@ -216,6 +247,7 @@ fn data_frame(
     total_len: u32,
     chunk_len: u16,
     chunks: u16,
+    count: u8,
     payload: &[u8],
 ) -> Vec<u8> {
     let mut out = vec![0u8; DATA_HEADER + payload.len()];
@@ -224,7 +256,7 @@ fn data_frame(
     out[2..10].copy_from_slice(&frame_id.to_be_bytes());
     out[10..14].copy_from_slice(&group_seq.to_be_bytes());
     out[14] = index;
-    out[15] = SHARD_COUNT;
+    out[15] = count;
     out[16..20].copy_from_slice(&total_len.to_be_bytes());
     out[20..22].copy_from_slice(&chunk_len.to_be_bytes());
     out[22..24].copy_from_slice(&chunks.to_be_bytes());
@@ -238,6 +270,8 @@ struct Group {
     shards: HashMap<u8, Vec<u8>>,
     /// Declared shard size, taken from the first shard; shards of another size are dropped.
     shard_len: usize,
+    /// Data shards in the group, taken from the first shard; a group is one geometry.
+    count: u8,
 }
 
 /// Rebuilds frames from shards: groups first, then the chunks of each frame.
@@ -259,25 +293,33 @@ impl Reassembler {
         if shard.frame_id <= self.finished {
             return None;
         }
+        // A frame far behind the last completed one can never be useful any more; retire
+        // it so a run of lost frames does not keep its shards for the whole session.
+        if shard.frame_id - self.finished > MAX_FRAME_WINDOW {
+            let oldest = shard.frame_id - MAX_FRAME_WINDOW;
+            self.frames.retain(|id, _| *id >= oldest);
+            self.groups.retain(|(id, _), _| *id >= oldest);
+        }
         let key = (shard.frame_id, shard.group_seq);
         let len = shard.payload.len();
         let group = self.groups.entry(key).or_insert_with(|| Group {
             shards: HashMap::new(),
             shard_len: len,
+            count: shard.count,
         });
-        if group.shard_len != len {
-            // A different shard size means the peer changed MTU mid-frame; nothing in
-            // this group can be rebuilt consistently any more.
+        if group.shard_len != len || group.count != shard.count {
+            // A different shard size or group width means the peer changed MTU mid-frame;
+            // nothing in this group can be rebuilt consistently any more.
             self.abandon(shard.frame_id);
             return None;
         }
         group.shards.insert(shard.index, shard.payload.to_vec());
 
-        let total = SHARD_COUNT as usize + PARITY_COUNT as usize;
+        let total = shard.count as usize + PARITY_COUNT as usize;
         let have = self.groups.get(&key).map(|g| g.shards.len()).unwrap_or(0);
-        if total - have > PARITY_COUNT as usize
-            || (have < SHARD_COUNT as usize && !self.can_solve(&key))
-        {
+        if total.saturating_sub(have) > PARITY_COUNT as usize {
+            // Still missing more shards than the parity could rebuild; the rest of the
+            // group may yet arrive, so keep it until a later frame retires this one.
             return None;
         }
         let Some(chunk) = self.solve(key, shard) else {
@@ -292,42 +334,24 @@ impl Reassembler {
         self.frames.remove(&frame_id);
     }
 
-    fn can_solve(&self, key: &(u64, u32)) -> bool {
-        let Some(group) = self.groups.get(key) else {
-            return false;
-        };
-        let missing = (0..SHARD_COUNT as usize)
-            .filter(|i| !group.shards.contains_key(&(*i as u8)))
-            .count();
-        let parity = (0..PARITY_COUNT as usize)
-            .filter(|p| {
-                group
-                    .shards
-                    .contains_key(&((SHARD_COUNT as usize + p) as u8))
-            })
-            .count();
-        missing <= parity
-    }
-
     fn solve(&mut self, key: (u64, u32), shard: Shard<'_>) -> Option<Vec<u8>> {
         let group = self.groups.remove(&key)?;
         let shard_len = group.shard_len;
-        let mut data: Vec<Option<Vec<u8>>> = vec![None; SHARD_COUNT as usize];
-        for i in 0..SHARD_COUNT as usize {
+        let count = group.count as usize;
+        let mut data: Vec<Option<Vec<u8>>> = vec![None; count];
+        for i in 0..count {
             if let Some(bytes) = group.shards.get(&(i as u8)) {
                 data[i] = Some(bytes.clone());
             }
         }
-        let missing: Vec<usize> = (0..SHARD_COUNT as usize)
-            .filter(|i| data[*i].is_none())
-            .collect();
+        let missing: Vec<usize> = (0..count).filter(|i| data[*i].is_none()).collect();
         if !missing.is_empty() {
-            let recovered = reconstruct(&group.shards, &data, &missing, shard_len)?;
+            let recovered = reconstruct(&group.shards, &data, &missing, shard_len, count)?;
             for (k, idx) in missing.iter().enumerate() {
                 data[*idx] = Some(recovered[k].clone());
             }
         }
-        let mut out = Vec::with_capacity(shard_len * SHARD_COUNT as usize);
+        let mut out = Vec::with_capacity(shard_len * count);
         for chunk in data {
             out.extend_from_slice(&chunk?);
         }
@@ -366,7 +390,15 @@ impl Reassembler {
             return None;
         }
         self.finished = shard.frame_id;
+        // Frames older than this one can never complete now, and their shards would
+        // otherwise sit in the maps for the rest of the session.
+        self.drop_before(self.finished);
         Some(payload)
+    }
+
+    fn drop_before(&mut self, finished: u64) {
+        self.frames.retain(|id, _| *id > finished);
+        self.groups.retain(|(id, _), _| *id > finished);
     }
 }
 
@@ -380,22 +412,20 @@ fn reconstruct(
     data: &[Option<Vec<u8>>],
     missing: &[usize],
     shard_len: usize,
+    count: usize,
 ) -> Option<Vec<Vec<u8>>> {
     let m = missing.len();
     let mut matrix: Vec<Vec<u8>> = Vec::with_capacity(m);
     let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(m);
     for p in 0..PARITY_COUNT as usize {
-        let Some(parity) = shards.get(&((SHARD_COUNT as usize + p) as u8)) else {
+        let Some(parity) = shards.get(&((count + p) as u8)) else {
             continue;
         };
-        let row: Vec<u8> = missing
-            .iter()
-            .map(|&j| gf::pat(SHARD_COUNT as usize + p, j))
-            .collect();
+        let row: Vec<u8> = missing.iter().map(|&j| gf::pat(count + p, j)).collect();
         let mut acc = parity.clone();
         for (j, bytes) in data.iter().enumerate() {
             let Some(bytes) = bytes else { continue };
-            let coef = gf::pat(SHARD_COUNT as usize + p, j);
+            let coef = gf::pat(count + p, j);
             if coef != 0 {
                 for (dst, src) in acc.iter_mut().zip(bytes) {
                     *dst ^= gf::mul(coef, *src);
@@ -565,6 +595,66 @@ mod tests {
         let payload = payload_of(group_capacity(MTU) * 2);
         assert_eq!(run(&payload, &[3, 11]).as_deref(), Some(&payload[..]));
         assert_eq!(run(&payload, &[5, 16]).as_deref(), Some(&payload[..]));
+    }
+
+    #[test]
+    fn short_frame_uses_few_datagrams() {
+        // A 1080p P frame at Balanced quality is about 5.8 KB: five data shards carry it,
+        // not a full group of sixteen.
+        let payload = payload_of(5_800);
+        assert_eq!(frames(&payload).len(), 7);
+        assert_eq!(run(&payload, &[]).as_deref(), Some(&payload[..]));
+        assert_eq!(run(&payload, &[0, 6]).as_deref(), Some(&payload[..]));
+    }
+
+    #[test]
+    fn unsolvable_frame_is_retired_by_a_later_one() {
+        let payload = payload_of(5_800);
+        let bufs = frames(&payload);
+        let mut r = Reassembler::default();
+        for shard in parsed(&bufs)
+            .into_iter()
+            .filter(|s| ![0, 1, 6].contains(&s.index))
+        {
+            assert!(r.push(shard).is_none());
+        }
+        // The group itself is kept while its remaining shards may still arrive.
+        assert!(!r.groups.is_empty());
+        // The next frame that completes retires it.
+        let later = shard_payload(2, &payload, MTU);
+        let mut released = None;
+        for shard in parsed(&later) {
+            released = released.or(r.push(shard));
+        }
+        assert_eq!(released.as_deref(), Some(&payload[..]));
+        assert!(r.groups.is_empty());
+        assert!(r.frames.is_empty());
+    }
+
+    #[test]
+    fn frames_far_behind_are_retired() {
+        let payload = payload_of(5_800);
+        let mut r = Reassembler::default();
+        for id in 1..=(MAX_FRAME_WINDOW + 8) {
+            let bufs = shard_payload(id, &payload, MTU);
+            let first = parsed(&bufs).into_iter().next().unwrap();
+            assert!(r.push(first).is_none());
+        }
+        assert!(r.groups.len() <= MAX_FRAME_WINDOW as usize + 1);
+    }
+
+    #[test]
+    fn rejects_a_frame_with_too_many_chunks() {
+        let mut buf = frames(&payload_of(16)).remove(0);
+        buf[22..24].copy_from_slice(&(MAX_CHUNKS + 1).to_be_bytes());
+        assert_eq!(parse(&buf), None);
+    }
+
+    #[test]
+    fn rejects_a_frame_longer_than_its_chunks() {
+        let mut buf = frames(&payload_of(16)).remove(0);
+        buf[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(parse(&buf), None);
     }
 
     #[test]

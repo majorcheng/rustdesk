@@ -18,6 +18,7 @@ use hbb_common::{
     tokio::{self, sync::mpsc, time::MissedTickBehavior},
     ResultType,
 };
+use quinn::SendDatagramError;
 
 use crate::quic_relay::QuicRelayTransport;
 use crate::relay_datagram::{self, Frame, Reassembler, MIN_USABLE_MTU};
@@ -28,6 +29,9 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// Give up after this many unanswered probes; media stays on the reliable stream for the
 /// rest of the session.
 const PROBE_ATTEMPTS: usize = 3;
+/// How often to look for a larger path MTU. Discovery only advances while data flows, so
+/// the size agreed at startup is not the size the path ends up with.
+const MTU_RECHECK: Duration = Duration::from_secs(2);
 /// Frames waiting for the message loop. A full queue drops the newest frame instead of
 /// growing, which is what a live stream wants: buffering only adds latency.
 const QUEUE_FRAMES: usize = 32;
@@ -101,6 +105,23 @@ impl MediaPath {
         }
         for shard in relay_datagram::shard_payload(frame_id, payload, mtu) {
             if let Err(err) = self.transport.send_datagram(Bytes::from(shard)) {
+                // A shard larger than the path allows means the MTU dropped under us, not
+                // that the datagram route is gone: shrink with it instead of leaving media
+                // on the reliable stream for the rest of the session.
+                if matches!(err, SendDatagramError::TooLarge) {
+                    let current = self.transport.max_datagram_size().unwrap_or(0);
+                    if current < MIN_USABLE_MTU {
+                        self.mtu.store(0, Ordering::Relaxed);
+                        log::info!(
+                            "Media path cannot carry {} bytes, falling back to the reliable stream",
+                            MIN_USABLE_MTU
+                        );
+                    } else if current < mtu {
+                        self.set_mtu(current);
+                        log::info!("Media datagrams shrunk to {} bytes for this path", current);
+                    }
+                    return Err(err.into());
+                }
                 self.mtu.store(0, Ordering::Relaxed);
                 log::info!(
                     "Media datagram send failed, falling back to the reliable stream: {}",
@@ -161,7 +182,7 @@ pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPa
 }
 
 async fn run(path: Arc<MediaPath>) {
-    let local = match path.local_mtu() {
+    let mut local = match path.local_mtu() {
         Some(mtu) => mtu,
         None => {
             log::info!(
@@ -171,12 +192,15 @@ async fn run(path: Arc<MediaPath>) {
             return;
         }
     };
-    let probe = Bytes::from(relay_datagram::encode_probe(local));
+    let mut probe = Bytes::from(relay_datagram::encode_probe(local));
     let mut attempts = 0usize;
     let mut reassembler = Reassembler::default();
     let mut first_frame = true;
     let mut interval = tokio::time::interval(PROBE_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut recheck = tokio::time::interval(MTU_RECHECK);
+    recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    recheck.tick().await;
 
     loop {
         tokio::select! {
@@ -201,17 +225,19 @@ async fn run(path: Arc<MediaPath>) {
                         }
                     }
                     Some(Frame::ProbeAck { mtu }) => {
-                        if path.mtu().is_none() {
-                            path.set_mtu(mtu.min(local));
-                            match path.mtu() {
-                                Some(mtu) => log::info!(
+                        let negotiated = mtu.min(local);
+                        if path.mtu().map_or(true, |mtu| negotiated > mtu) {
+                            path.set_mtu(negotiated);
+                            if negotiated >= MIN_USABLE_MTU {
+                                log::info!(
                                     "Media datagrams enabled, {} bytes per shard",
-                                    mtu
-                                ),
-                                None => log::info!(
+                                    negotiated
+                                );
+                            } else {
+                                log::info!(
                                     "Peer datagram size {} is too small for media",
-                                    mtu
-                                ),
+                                    negotiated
+                                );
                             }
                         }
                     }
@@ -230,6 +256,18 @@ async fn run(path: Arc<MediaPath>) {
                         }
                     }
                     None => log::trace!("Unknown media datagram, ignoring"),
+                }
+            }
+            _ = recheck.tick() => {
+                let current = path.transport.max_datagram_size().unwrap_or(0);
+                if current > local {
+                    local = current;
+                    probe = Bytes::from(relay_datagram::encode_probe(local));
+                    attempts = 0;
+                    log::debug!("Media path MTU grew to {}, probing again", local);
+                    if let Err(err) = path.transport.send_datagram(probe.clone()) {
+                        log::debug!("Media probe failed: {}", err);
+                    }
                 }
             }
             _ = interval.tick(), if path.mtu().is_none() => {
