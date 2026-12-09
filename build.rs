@@ -102,6 +102,8 @@ fn main() {
         #[cfg(target_os = "macos")]
         build_mac();
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        // `UCKeyTranslate` and `TIS*` live in HIToolbox, which is part of Carbon.
+        println!("cargo:rustc-link-lib=framework=Carbon");
     }
     if target_os == "android" {
         build_android_ifaddrs();

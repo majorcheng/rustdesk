@@ -857,6 +857,162 @@ pub fn is_logon_screen() -> bool {
     is_prelogin() || is_locked()
 }
 
+// Same question as `is_logon_screen`, cheap enough to ask on every key event.
+// `is_locked` spawns `ioreg`, which costs tens of milliseconds.
+fn is_logon_screen_cheap() -> bool {
+    use core_foundation::{
+        base::{CFType, TCFType},
+        boolean::CFBoolean,
+        dictionary::CFDictionary,
+        string::CFString,
+    };
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+    unsafe {
+        let raw = CGSessionCopyCurrentDictionary();
+        if raw.is_null() {
+            // No graphical session yet: the login window owns the input.
+            return true;
+        }
+        let dict = CFDictionary::<CFString, CFType>::wrap_under_create_rule(raw as _);
+        dict.find(&CFString::new("CGSSessionScreenIsLocked"))
+            .filter(|value| value.instance_of::<CFBoolean>())
+            .map(|value| {
+                bool::from(CFBoolean::wrap_under_get_rule(
+                    value.as_concrete_TypeRef() as *const _,
+                ))
+            })
+            .unwrap_or(false)
+    }
+}
+
+// Login window drops keycodes while a screen recorder is attached: it keeps the password
+// field in its hidden state and only takes events that carry the characters themselves.
+// Returns true when the event was consumed.
+pub fn simulate_text_at_logon_screen(keycode: u16, keydown: bool) -> bool {
+    use core_graphics::event::{CGEvent, CGEventTapLocation};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+    if !keydown {
+        return false;
+    }
+    if !is_logon_screen_cheap() {
+        return false;
+    }
+    let flags = source_flags();
+    // Leave shortcuts to the keycode path.
+    if flags & (FLAG_COMMAND | FLAG_CONTROL) != 0 {
+        return false;
+    }
+    let chars = unsafe { keycode_to_string(keycode, carbon_modifiers(flags)) };
+    if !is_printable(&chars) {
+        return false;
+    }
+    let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
+        return false;
+    };
+    let Ok(event) = CGEvent::new_keyboard_event(source, keycode, true) else {
+        return false;
+    };
+    event.set_string(&chars);
+    event.post(CGEventTapLocation::HID);
+    true
+}
+
+const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
+const FLAG_SHIFT: u64 = 0x0002_0000;
+const FLAG_CONTROL: u64 = 0x0004_0000;
+const FLAG_ALTERNATE: u64 = 0x0008_0000;
+const FLAG_COMMAND: u64 = 0x0010_0000;
+
+fn source_flags() -> u64 {
+    extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    }
+    // kCGEventSourceStateCombinedSessionState
+    unsafe { CGEventSourceFlagsState(0) }
+}
+
+fn carbon_modifiers(flags: u64) -> u32 {
+    // Carbon modifier masks used by `UCKeyTranslate`.
+    let mut modifiers = 0;
+    if flags & FLAG_SHIFT != 0 {
+        modifiers |= 0x0200;
+    }
+    if flags & FLAG_ALPHA_SHIFT != 0 {
+        modifiers |= 0x0400;
+    }
+    if flags & FLAG_ALTERNATE != 0 {
+        modifiers |= 0x0800;
+    }
+    modifiers
+}
+
+unsafe fn keycode_to_string(keycode: u16, modifiers: u32) -> String {
+    extern "C" {
+        fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+        fn TISGetInputSourceProperty(
+            source: *const c_void,
+            property: *const c_void,
+        ) -> *const c_void;
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn LMGetKbdType() -> u8;
+        fn UCKeyTranslate(
+            layout: *const c_void,
+            keycode: u16,
+            key_action: u16,
+            modifiers: u32,
+            keyboard_type: u32,
+            key_translate_options: u32,
+            dead_key_state: *mut u32,
+            max_length: usize,
+            length: *mut usize,
+            chars: *mut u16,
+        ) -> i32;
+        static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    }
+    let source = TISCopyCurrentKeyboardLayoutInputSource();
+    if source.is_null() {
+        return String::new();
+    }
+    let layout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    let text = if layout.is_null() {
+        String::new()
+    } else {
+        let mut dead_key_state = 0;
+        let mut length = 0;
+        let mut chars = [0u16; 8];
+        // kUCKeyActionDown
+        let status = UCKeyTranslate(
+            CFDataGetBytePtr(layout) as *const c_void,
+            keycode,
+            0,
+            modifiers,
+            LMGetKbdType() as u32,
+            0, // kUCKeyTranslateNoDeadKeysBit off: keep dead keys so accents compose
+            &mut dead_key_state,
+            chars.len(),
+            &mut length,
+            chars.as_mut_ptr(),
+        );
+        if status == 0 {
+            String::from_utf16_lossy(&chars[..length.min(chars.len())])
+        } else {
+            String::new()
+        }
+    };
+    core_foundation::base::CFRelease(source as _);
+    text
+}
+
+fn is_printable(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| {
+            !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c)
+        })
+}
+
 pub fn is_root() -> bool {
     crate::username() == "root"
 }

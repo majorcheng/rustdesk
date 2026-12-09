@@ -1611,6 +1611,10 @@ pub fn reset_input_ondisconn() {
 }
 
 fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
+    #[cfg(target_os = "macos")]
+    if crate::platform::simulate_text_at_logon_screen(code, keydown) {
+        return;
+    }
     #[cfg(target_os = "windows")]
     let rawkey = RawKey::ScanCode(code);
     #[cfg(target_os = "linux")]
