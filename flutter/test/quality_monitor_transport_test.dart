@@ -1,4 +1,3 @@
-import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:uuid/uuid.dart';
@@ -17,12 +16,13 @@ class _FakeFFI implements FFI {
 }
 
 void main() {
-  test('the quality monitor names the WebRTC transport only on web', () {
+  test('the quality monitor names the relay transport', () {
     final ffi = _FakeFFI();
-    ffi.ffiModel.cachedPeerData.streamType = 'WebRTC';
     final model = QualityMonitorModel(WeakReference(ffi));
-    // Off the web the session tab's tooltip already names the transport.
-    expect(isWeb, isFalse);
-    expect(model.webrtcTransport, isNull);
+    expect(model.transport, isNull);
+    ffi.ffiModel.cachedPeerData.streamType = 'Relay';
+    expect(model.transport, 'Relay TCP');
+    ffi.ffiModel.cachedPeerData.streamType = 'QUIC';
+    expect(model.transport, 'Relay QUIC');
   });
 }
