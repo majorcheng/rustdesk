@@ -24,6 +24,11 @@ use crate::{
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
+use base::{
+    config::keys,
+    fs::{self, can_enable_overwrite_detection, JobType},
+    message_proto::{option_message::BoolOption, permission_info::Permission},
+};
 use cidr_utils::cidr::IpCidr;
 #[cfg(target_os = "android")]
 use hbb_common::protobuf::EnumOrUnknown;
@@ -44,11 +49,6 @@ use hbb_common::{
         time::{self, Duration, Instant},
     },
     tokio_util::codec::{BytesCodec, Framed},
-};
-use base::{
-    config::keys,
-    fs::{self, can_enable_overwrite_detection, JobType},
-    message_proto::{option_message::BoolOption, permission_info::Permission},
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use scrap::android::{call_main_service_key_event, call_main_service_pointer_input};
@@ -228,10 +228,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     x == 0
 }
 
-async fn wait_for_peer_close(stream: &mut Stream, is_kcp: bool) {
+fn peer_close_timeout(
+    stream: &Stream,
+    is_kcp: bool,
+    manual_disconnect: bool,
+    authorized: bool,
+) -> Option<Duration> {
     // KCP uses a loopback TCP stream and can wait until the timeout when its endpoint stops.
-    let timeout_secs = if is_kcp || stream.is_webrtc() { 1 } else { 10 };
-    let _ = time::timeout(Duration::from_secs(timeout_secs), async {
+    if is_kcp || stream.is_webrtc() {
+        return Some(Duration::from_secs(1));
+    }
+    if manual_disconnect && matches!(stream, Stream::Tcp(_) | Stream::WebSocket(_)) {
+        return Some(Duration::from_secs(if authorized { 10 } else { 1 }));
+    }
+    None
+}
+
+async fn wait_for_peer_close(stream: &mut Stream, timeout: Duration) {
+    let _ = time::timeout(timeout, async {
         while let Some(Ok(_)) = stream.next().await {}
     })
     .await;
@@ -257,9 +271,7 @@ fn is_key_frame(value: &Message) -> bool {
         return false;
     };
     match &vf.union {
-        Some(Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f)) => {
-            f.frames.iter().any(|e| e.key)
-        }
+        Some(Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f)) => f.frames.iter().any(|e| e.key),
         _ => false,
     }
 }
@@ -413,7 +425,8 @@ pub struct Connection<'a> {
     /// The session loop's end of the clipboard stream, when one is open.
     bulk_sink: Option<crate::bulk_stream::Sink>,
     /// What the clipboard stream's pump posts back, until the stream ends.
-    bulk_events: Option<hbb_common::tokio::sync::mpsc::UnboundedReceiver<crate::bulk_stream::Event>>,
+    bulk_events:
+        Option<hbb_common::tokio::sync::mpsc::UnboundedReceiver<crate::bulk_stream::Event>>,
     server: super::ServerPtrWeak,
     hash: Hash,
     read_jobs: Vec<fs::TransferJob>,
@@ -614,13 +627,12 @@ impl Connection<'_> {
     ) {
         // The admission place stays held while the transport drains, unless a newer
         // connection needs it.
-        let is_kcp = meta.is_kcp;
-        let (wait_for_close, unauthorized) =
+        let (close_timeout, unauthorized) =
             Self::_start(addr, &mut stream, id, server, meta, unauthorized, clip).await;
-        if wait_for_close {
+        if let Some(timeout) = close_timeout {
             // Only the transport is needed here. Session cleanup must not wait for the peer.
             tokio::select! {
-                _ = wait_for_peer_close(&mut stream, is_kcp) => {}
+                _ = wait_for_peer_close(&mut stream, timeout) => {}
                 _ = unauthorized_evicted(&unauthorized) => {}
             }
         }
@@ -634,7 +646,7 @@ impl Connection<'_> {
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
         clip: Option<Stream>,
-    ) -> (bool, Option<UnauthorizedID>) {
+    ) -> (Option<Duration>, Option<UnauthorizedID>) {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
@@ -788,7 +800,7 @@ impl Connection<'_> {
             conn.closed = true;
             // sleep to ensure msg got received.
             sleep(1.).await;
-            return (false, None);
+            return (None, None);
         }
         #[cfg(target_os = "android")]
         start_channel(rx_to_cm, tx_from_cm);
@@ -1442,10 +1454,12 @@ impl Connection<'_> {
         }
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
-        (
-            conn.should_wait_for_peer_close(is_kcp, manual_disconnect),
-            conn.unauthorized_id.take(),
-        )
+        let close_timeout = if conn.sent_final_message {
+            peer_close_timeout(conn.stream, is_kcp, manual_disconnect, conn.authorized)
+        } else {
+            None
+        };
+        (close_timeout, conn.unauthorized_id.take())
     }
 
     /// Mouse moves carry only the newest pointer position, so all but the last of a backlog are
@@ -2473,7 +2487,8 @@ impl Connection<'_> {
             self.keyboard = false;
             let is_existing_dir = !dir.is_empty() && std::path::Path::new(&dir).is_dir();
             #[cfg(target_os = "android")]
-            let is_existing_dir = is_existing_dir || fs::android::is_path(std::path::Path::new(&dir));
+            let is_existing_dir =
+                is_existing_dir || fs::android::is_path(std::path::Path::new(&dir));
             #[cfg(target_os = "android")]
             let is_allowed_dir =
                 is_existing_dir && crate::common::is_peer_path_allowed_async(&dir, false).await;
@@ -4430,7 +4445,9 @@ impl Connection<'_> {
                         self.refresh_video_display(Some(request.display as usize));
                     }
                 }
-                Some(message::Union::PortForwardChannel(ch)) => self.handle_port_forward_channel(ch),
+                Some(message::Union::PortForwardChannel(ch)) => {
+                    self.handle_port_forward_channel(ch)
+                }
                 Some(message::Union::TerminalAction(action)) => {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     allow_err!(self.handle_terminal_action(action).await);
@@ -5748,15 +5765,6 @@ impl Connection<'_> {
         }
     }
 
-    fn should_wait_for_peer_close(&self, is_kcp: bool, manual_disconnect: bool) -> bool {
-        // The controller or relay may still be writing when an active session is disconnected.
-        let wait_for_manual_close = manual_disconnect
-            && self.authorized
-            && matches!(self.stream, Stream::Tcp(_) | Stream::WebSocket(_));
-        // Dropping WebRTC or KCP can discard a queued final message.
-        self.sent_final_message && (is_kcp || self.stream.is_webrtc() || wait_for_manual_close)
-    }
-
     // The `reason` should be consistent with `check_if_retry` if not empty
     async fn send_close_reason_no_retry(&mut self, reason: &str) {
         let mut misc = Misc::new();
@@ -6753,7 +6761,7 @@ impl Connection<'_> {
     async fn handle_terminal_action(&mut self, action: TerminalAction) -> ResultType<()> {
         debug_assert!(self.terminal_user_token.is_some());
         let Some(user_token) = self.terminal_user_token.clone() else {
-            // unreacheable, but keep it for safety
+            // unreachable, but keep it for safety
             bail!("Terminal user token is not set.");
         };
         let mut proxy = terminal_service::TerminalServiceProxy::new(
@@ -7670,6 +7678,16 @@ mod test {
     }
 
     #[tokio::test]
+    async fn tcp_pending_manual_disconnect_has_a_one_second_grace_period() {
+        let (host, _peer, _) = stalled_incoming().await;
+        assert_eq!(
+            peer_close_timeout(&host, false, true, false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(peer_close_timeout(&host, false, false, false), None);
+    }
+
+    #[tokio::test]
     async fn tcp_upload_receives_manual_disconnect_reason() {
         use hbb_common::{bytes::Bytes, futures::stream};
 
@@ -7689,7 +7707,8 @@ mod test {
                 controlled.send(block).await.unwrap();
                 let close = misc_msg(|m| m.set_close_reason(reason.into()));
                 controlled.send(&close).await.unwrap();
-                wait_for_peer_close(&mut controlled, false).await;
+                let timeout = peer_close_timeout(&controlled, false, true, true).unwrap();
+                wait_for_peer_close(&mut controlled, timeout).await;
             };
             let upload_block = upload_block.clone();
             let client = async move {
@@ -7744,7 +7763,8 @@ mod test {
             let frame = controller.next_timeout(3000).await.expect("close reason");
             Message::parse_from_bytes(&frame.unwrap()).unwrap()
         });
-        wait_for_peer_close(&mut controlled, false).await;
+        let timeout = peer_close_timeout(&controlled, false, true, true).unwrap();
+        wait_for_peer_close(&mut controlled, timeout).await;
         drop(controlled);
         assert_eq!(reader.await.unwrap().misc().close_reason(), reason);
     }
@@ -7757,7 +7777,8 @@ mod test {
         let sender = tokio::spawn(async move {
             let message = misc_msg(|m| m.set_close_reason(reason.into()));
             controlled.send(&message).await.unwrap();
-            wait_for_peer_close(&mut controlled, true).await;
+            let timeout = peer_close_timeout(&controlled, true, true, true).unwrap();
+            wait_for_peer_close(&mut controlled, timeout).await;
             drop(controlled);
             drop(controlled_guard);
         });
