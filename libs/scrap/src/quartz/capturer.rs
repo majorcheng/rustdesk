@@ -1,13 +1,20 @@
-use std::ptr;
+use std::{
+    ptr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use block::{Block, ConcreteBlock};
-use hbb_common::libc::c_void;
-use std::sync::{Arc, Mutex};
+use hbb_common::{libc::c_void, log};
 
 use super::config::Config;
 use super::display::Display;
 use super::ffi::*;
 use super::frame::Frame;
+
+// The stop callback is normally delivered within a frame interval. macOS does not always send it,
+// and an unbounded wait would hang the video service thread forever, blocking every later session.
+const STOP_TIMEOUT: Duration = Duration::from_millis(1000);
 
 pub struct Capturer {
     stream: CGDisplayStreamRef,
@@ -98,11 +105,15 @@ impl Drop for Capturer {
     fn drop(&mut self) {
         unsafe {
             let _ = CGDisplayStreamStop(self.stream);
-            loop {
-                if *self.stopped.lock().unwrap() {
+            // A `Frame` retains its own surface and a running handler block is retained by the block
+            // runtime, so releasing the stream after the timeout does not free memory still in use.
+            let deadline = Instant::now() + STOP_TIMEOUT;
+            while !*self.stopped.lock().unwrap() {
+                if Instant::now() >= deadline {
+                    log::warn!("no stopped callback from display stream within {STOP_TIMEOUT:?}");
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(30));
             }
             CFRelease(self.stream);
             dispatch_release(self.queue);
