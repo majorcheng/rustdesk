@@ -608,6 +608,14 @@ class QualityMonitor extends StatelessWidget {
                       _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
                       if (qualityMonitorModel.transport != null)
                         _row("Transport", qualityMonitorModel.transport!),
+                      Obx(() {
+                        final on = qualityMonitorModel.privacyOn;
+                        return _row(
+                            "Privacy",
+                            on == null
+                                ? '-'
+                                : translate(on ? 'On' : 'Off'));
+                      }),
                     ],
                   ),
                 )

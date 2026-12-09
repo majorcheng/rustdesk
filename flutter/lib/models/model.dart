@@ -3936,6 +3936,18 @@ class QualityMonitorModel with ChangeNotifier {
     return 'Direct $streamType';
   }
 
+  // The success branches of the privacy-mode toggle no longer open a dialog, so the
+  // monitor is where the state shows up.
+  bool? get privacyOn {
+    final ffi = parent.target;
+    if (ffi == null) return null;
+    try {
+      return PrivacyModeState.find(ffi.id).value.isNotEmpty;
+    } catch (_) {
+      return null;
+    }
+  }
+
   checkShowQualityMonitor(SessionID sessionId) async {
     final show = await bind.sessionGetToggleOption(
             sessionId: sessionId, arg: 'show-quality-monitor') ==
