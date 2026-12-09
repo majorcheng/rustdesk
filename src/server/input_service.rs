@@ -2,6 +2,8 @@
 use super::rdp_input::client::{RdpInputKeyboard, RdpInputMouse};
 use super::*;
 use crate::input::*;
+#[cfg(target_os = "macos")]
+use crate::platform::macos_key_inject::KeyInjector;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::whiteboard;
 use base::message_proto::{
@@ -12,8 +14,6 @@ use dispatch::Queue;
 use enigo::{Enigo, Key, KeyboardControllable, MouseButton, MouseControllable};
 use hbb_common::{get_time, protobuf::EnumOrUnknown};
 use rdev::{self, EventType, Key as RdevKey, KeyCode, RawKey};
-#[cfg(target_os = "macos")]
-use rdev::{CGEventSourceStateID, CGEventTapLocation, VirtualInput};
 #[cfg(target_os = "linux")]
 use scrap::wayland::pipewire::RDP_SESSION_INFO;
 #[cfg(target_os = "linux")]
@@ -706,7 +706,7 @@ lazy_static::lazy_static! {
 
 #[cfg(target_os = "macos")]
 struct VirtualInputState {
-    virtual_input: VirtualInput,
+    input: KeyInjector,
     capslock_down: bool,
 }
 
@@ -715,33 +715,23 @@ impl VirtualInputState {
     const KEY_UP_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
     fn new() -> Option<Self> {
-        VirtualInput::new(
-            CGEventSourceStateID::CombinedSessionState,
-            // Note: `CGEventTapLocation::Session` will be affected by the mouse events.
-            // When we're simulating key events, then move the physical mouse, the key events will be affected.
-            // It looks like https://github.com/rustdesk/rustdesk/issues/9729#issuecomment-2432306822
-            // 1. Press "Command" key in RustDesk
-            // 2. Move the physical mouse
-            // 3. Press "V" key in RustDesk
-            // Then the controlled side just prints "v" instead of pasting.
-            //
-            // Changing `CGEventTapLocation::Session` to `CGEventTapLocation::HID` fixes it.
-            // But we do not consider this as a bug, because it's not a common case,
-            // we consider only RustDesk operates the controlled side.
-            //
-            // https://developer.apple.com/documentation/coregraphics/cgeventtaplocation/
-            CGEventTapLocation::Session,
-        )
-        .map(|virtual_input| Self {
-            virtual_input,
+        Some(Self {
+            input: KeyInjector::new(),
             capslock_down: false,
         })
-        .ok()
     }
 
     #[inline]
-    fn simulate(&self, event_type: &EventType) -> ResultType<()> {
-        Ok(self.virtual_input.simulate(&event_type)?)
+    fn simulate(&mut self, event_type: &EventType) -> ResultType<()> {
+        match event_type {
+            EventType::KeyPress(RdevKey::RawKey(RawKey::MacVirtualKeycode(keycode))) => {
+                self.input.key(*keycode, true)
+            }
+            EventType::KeyRelease(RdevKey::RawKey(RawKey::MacVirtualKeycode(keycode))) => {
+                self.input.key(*keycode, false)
+            }
+            _ => Err(hbb_common::anyhow::anyhow!("unsupported macOS input event")),
+        }
     }
 }
 
@@ -1561,11 +1551,24 @@ pub async fn lock_screen() {
             handle_key(&key_event);
             key_event.down = false;
             handle_key(&key_event);
+
+            release_lock_screen_modifiers();
         });
     } else {
     crate::platform::lock_screen();
     }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn release_lock_screen_modifiers() {
+    // `lock_screen` injects the hotkey with Command and Control in the enigo flags and never
+    // releases them. The HID state keeps both as held, and a later session inherits them: the
+    // login window then reads every keystroke as a Command+Control shortcut and drops it.
+    let mut en = ENIGO.lock().unwrap();
+    en.reset_flag();
+    en.key_up(Key::Meta);
+    en.key_up(Key::Control);
 }
 
 #[inline]
@@ -1601,6 +1604,9 @@ pub fn handle_key(evt: &KeyEvent) {
 fn reset_input() {
     unsafe {
         let _lock = VIRTUAL_INPUT_MTX.lock();
+        if let Some(input) = VIRTUAL_INPUT_STATE.as_mut() {
+            input.input.reset();
+        }
         VIRTUAL_INPUT_STATE = VirtualInputState::new();
     }
 }
@@ -1611,10 +1617,6 @@ pub fn reset_input_ondisconn() {
 }
 
 fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
-    #[cfg(target_os = "macos")]
-    if crate::platform::simulate_text_at_logon_screen(code, keydown) {
-        return;
-    }
     #[cfg(target_os = "windows")]
     let rawkey = RawKey::ScanCode(code);
     #[cfg(target_os = "linux")]
@@ -1653,7 +1655,7 @@ fn sim_rdev_rawkey_virtual(code: u32, keydown: bool) {
 fn simulate_(event_type: &EventType) {
     unsafe {
         let _lock = VIRTUAL_INPUT_MTX.lock();
-        if let Some(input) = VIRTUAL_INPUT_STATE.as_ref() {
+        if let Some(input) = VIRTUAL_INPUT_STATE.as_mut() {
             let _ = input.simulate(&event_type);
         } else if matches!(event_type, EventType::KeyRelease(_)) {
             hbb_common::throttled_log!(

@@ -1564,6 +1564,8 @@ impl Connection<'_> {
         }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
+        #[cfg(target_os = "macos")]
+        reset_input_ondisconn();
         log::debug!("Input thread exited");
     }
 
