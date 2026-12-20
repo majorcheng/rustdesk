@@ -102,6 +102,8 @@ extern "C" {
     ) -> CFArrayRef;
 
     pub fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+
+    pub fn CFBooleanGetValue(boolean: *const c_void) -> u8;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -160,6 +162,7 @@ extern "C" {
 #[link(name = "VideoToolbox", kind = "framework")]
 extern "C" {
     pub static kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: CFStringRef;
+    pub static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: CFStringRef;
     pub static kVTCompressionPropertyKey_RealTime: CFStringRef;
     pub static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     pub static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
@@ -167,6 +170,8 @@ extern "C" {
     pub static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
     pub static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
     pub static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
+    pub static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
+    pub static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CFStringRef;
     pub static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
     pub fn VTCompressionSessionCreate(
@@ -186,6 +191,13 @@ extern "C" {
         session: VTCompressionSessionRef,
         property_key: CFStringRef,
         property_value: *const c_void,
+    ) -> OSStatus;
+
+    pub fn VTSessionCopyProperty(
+        session: VTCompressionSessionRef,
+        property_key: CFStringRef,
+        allocator: CFAllocatorRef,
+        property_value_out: *mut *mut c_void,
     ) -> OSStatus;
 
     pub fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;

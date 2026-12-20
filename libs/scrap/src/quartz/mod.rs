@@ -12,6 +12,7 @@ mod frame;
 pub mod vt_annexb;
 pub mod vt_encoder;
 pub mod vt_ffi;
+mod vt_session;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

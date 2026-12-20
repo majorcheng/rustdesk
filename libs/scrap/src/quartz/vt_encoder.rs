@@ -13,20 +13,21 @@ use crate::{
     codec::{base_bitrate, EncoderApi, EncoderCfg},
     quartz::{
         ffi::{
-            cfbool, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks,
-            CFDictionaryCreate, CFNumberCreate, CFNumberType, CFRelease, CFRetain,
-            IOSurfaceDecrementUseCount, IOSurfaceIncrementUseCount, IOSurfaceRef,
+            CFRelease, CFRetain, IOSurfaceDecrementUseCount, IOSurfaceIncrementUseCount,
+            IOSurfaceRef,
         },
         vt_annexb::{append_parameter_sets, copy_avcc_to_annex_b, is_sync_sample},
         vt_ffi::*,
+        vt_session::{
+            apply_session_bitrate, configure_vt_session, create_vt_session, is_hevc_i444_supported,
+        },
     },
     CodecFormat, EncodeInput, EncodeYuvFormat, Pixfmt,
 };
 
-const DEFAULT_GOP: i32 = 7200;
 const MIN_BITRATE_KBPS: u32 = 200;
 const MAX_BITRATE_KBPS: u32 = 80_000;
-const MIN_DATA_RATE_LIMIT_BYTES: i64 = 512 * 1024;
+const I444_BITRATE_SCALE: f32 = 1.4;
 const K_VT_ENCODE_INFO_FRAME_DROPPED: VTEncodeInfoFlags = 1 << 1;
 
 static DISABLE_VT_H264: AtomicBool = AtomicBool::new(false);
@@ -84,6 +85,7 @@ struct CallbackState {
 pub struct VtEncoder {
     session: VTCompressionSessionRef,
     config: VtEncoderConfig,
+    i444: bool,
     bitrate_kbps: u32,
     expected_fps: u32,
     has_low_latency_rc: bool,
@@ -116,6 +118,10 @@ impl VtEncoder {
         }
     }
 
+    pub fn is_i444_available() -> bool {
+        Self::is_available(CodecFormat::H265) && is_hevc_i444_supported()
+    }
+
     pub fn disable_codec(codec: CodecFormat) {
         match codec {
             CodecFormat::H264 => DISABLE_VT_H264.store(true, Ordering::Relaxed),
@@ -124,7 +130,7 @@ impl VtEncoder {
         }
     }
 
-    pub fn calc_bitrate(width: usize, height: usize, ratio: f32, h264: bool) -> u32 {
+    pub fn calc_bitrate(width: usize, height: usize, ratio: f32, h264: bool, i444: bool) -> u32 {
         let base = base_bitrate(width as u32, height as u32) as f32 * ratio;
         let threshold = 2000.0;
         let decay_rate = 0.001;
@@ -139,49 +145,17 @@ impl VtEncoder {
         } else {
             1.5
         };
-        ((base * factor) as u32).clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
-    }
-
-    fn apply_bitrate(&self, bitrate_kbps: u32) -> ResultType<()> {
-        let bps = (bitrate_kbps as i64) * 1000;
-        unsafe {
-            set_cf_i64_prop(self.session, kVTCompressionPropertyKey_AverageBitRate, bps)?;
-            if self.has_low_latency_rc {
-                return Ok(());
-            }
-            // Legacy macOS (< 11.3) without EnableLowLatencyRateControl uses DataRateLimits.
-            let peak_bytes = ((bps / 8) * 5 / 2).max(MIN_DATA_RATE_LIMIT_BYTES);
-            let window_secs = 1.0_f64;
-            let bytes_num = CFNumberCreate(
-                ptr::null_mut(),
-                CFNumberType::SInt64,
-                &peak_bytes as *const i64 as *const c_void,
-            );
-            let secs_num = CFNumberCreate(
-                ptr::null_mut(),
-                CFNumberType::Float64,
-                &window_secs as *const f64 as *const c_void,
-            );
-            let _g1 = CfGuard(bytes_num);
-            let _g2 = CfGuard(secs_num);
-            let elems: [*const c_void; 2] = [bytes_num as *const c_void, secs_num as *const c_void];
-            let arr = CFArrayCreate(ptr::null_mut(), elems.as_ptr(), 2, &kCFTypeArrayCallBacks);
-            let _g3 = CfGuard(arr);
-            let st = VTSessionSetProperty(
-                self.session,
-                kVTCompressionPropertyKey_DataRateLimits,
-                arr as *const c_void,
-            );
-            if st != 0 {
-                log::debug!("VT DataRateLimits status={}", st);
-            }
-        }
-        Ok(())
+        let chroma_scale = if i444 && !h264 {
+            I444_BITRATE_SCALE
+        } else {
+            1.0
+        };
+        ((base * factor * chroma_scale) as u32).clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
     }
 }
 
 impl EncoderApi for VtEncoder {
-    fn new(cfg: EncoderCfg, _i444: bool) -> ResultType<Self>
+    fn new(cfg: EncoderCfg, i444: bool) -> ResultType<Self>
     where
         Self: Sized,
     {
@@ -193,22 +167,30 @@ impl EncoderApi for VtEncoder {
             CodecFormat::H265 => K_CM_VIDEO_CODEC_TYPE_HEVC,
             other => bail!("VtEncoder does not support {:?}", other),
         };
+        let use_i444 = i444 && config.codec == CodecFormat::H265;
         let callback_state = Box::new(CallbackState {
             codec: config.codec,
             slot: Mutex::new(None),
             frame_dropped: AtomicBool::new(false),
         });
-        let (session, has_low_latency_rc) =
-            create_vt_session(&config, codec_type, &callback_state)?;
+        let (session, has_low_latency_rc) = create_vt_session(
+            &config,
+            codec_type,
+            use_i444,
+            vt_output_callback,
+            callback_state.as_ref() as *const CallbackState as *mut c_void,
+        )?;
         let bitrate_kbps = Self::calc_bitrate(
             config.width,
             config.height,
             config.quality,
             config.codec == CodecFormat::H264,
+            use_i444,
         );
         let encoder = Self {
             session,
             config,
+            i444: use_i444,
             bitrate_kbps,
             expected_fps: 30,
             has_low_latency_rc,
@@ -216,12 +198,20 @@ impl EncoderApi for VtEncoder {
             last_surface: None,
             callback_state,
         };
-        configure_vt_session(encoder.session, &encoder.config)?;
-        encoder.apply_bitrate(bitrate_kbps)?;
+        configure_vt_session(encoder.session, &encoder.config, encoder.i444)?;
+        apply_session_bitrate(encoder.session, encoder.has_low_latency_rc, bitrate_kbps)?;
         let st = unsafe { VTCompressionSessionPrepareToEncodeFrames(encoder.session) };
         if st != 0 {
             bail!("VTCompressionSessionPrepareToEncodeFrames failed: {}", st);
         }
+        log::info!(
+            "VtEncoder ready: codec={:?}, {}x{}, i444={}, bitrate={}kbps",
+            encoder.config.codec,
+            encoder.config.width,
+            encoder.config.height,
+            encoder.i444,
+            encoder.bitrate_kbps
+        );
         Ok(encoder)
     }
 
@@ -346,8 +336,9 @@ impl EncoderApi for VtEncoder {
             self.config.height,
             ratio,
             self.config.codec == CodecFormat::H264,
+            self.i444,
         );
-        self.apply_bitrate(bitrate)?;
+        apply_session_bitrate(self.session, self.has_low_latency_rc, bitrate)?;
         self.bitrate_kbps = bitrate;
         self.config.quality = ratio;
         Ok(())
@@ -391,80 +382,6 @@ impl EncoderApi for VtEncoder {
         self.force_key_frame = true;
         true
     }
-}
-
-fn create_vt_session(
-    config: &VtEncoderConfig,
-    codec_type: CMVideoCodecType,
-    callback_state: &CallbackState,
-) -> ResultType<(VTCompressionSessionRef, bool)> {
-    unsafe {
-        let mut keys: Vec<*mut c_void> =
-            vec![kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as *mut c_void];
-        let mut vals: Vec<*mut c_void> = vec![cfbool(true)];
-        let mut has_low_latency_rc = false;
-        if let Some(low_lat) =
-            optional_cfstring_symbol(b"kVTVideoEncoderSpecification_EnableLowLatencyRateControl\0")
-        {
-            keys.push(low_lat as *mut c_void);
-            vals.push(cfbool(true));
-            has_low_latency_rc = true;
-        }
-        let spec = CFDictionaryCreate(
-            ptr::null_mut(),
-            keys.as_ptr(),
-            vals.as_ptr(),
-            keys.len() as i64,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        );
-        let _spec_guard = CfGuard(spec);
-
-        let mut session: VTCompressionSessionRef = ptr::null_mut();
-        let st = VTCompressionSessionCreate(
-            ptr::null_mut(),
-            config.width as i32,
-            config.height as i32,
-            codec_type,
-            spec,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            Some(vt_output_callback),
-            callback_state as *const CallbackState as *mut c_void,
-            &mut session,
-        );
-        if st != 0 || session.is_null() {
-            bail!("VTCompressionSessionCreate failed: {}", st);
-        }
-        Ok((session, has_low_latency_rc))
-    }
-}
-
-fn configure_vt_session(
-    session: VTCompressionSessionRef,
-    config: &VtEncoderConfig,
-) -> ResultType<()> {
-    let gop = config
-        .keyframe_interval
-        .map(|g| g as i32)
-        .unwrap_or(DEFAULT_GOP);
-    unsafe {
-        set_cf_bool_prop(session, kVTCompressionPropertyKey_RealTime, true)?;
-        set_cf_bool_prop(
-            session,
-            kVTCompressionPropertyKey_AllowFrameReordering,
-            false,
-        )?;
-        let _ = set_cf_i32_prop(session, kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
-        let _ = set_cf_i32_prop(session, kVTCompressionPropertyKey_ExpectedFrameRate, 30);
-        let _ = set_cf_i32_prop(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gop);
-        if let Some(prio) = optional_cfstring_symbol(
-            b"kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality\0",
-        ) {
-            let _ = set_cf_bool_prop(session, prio, true);
-        }
-    }
-    Ok(())
 }
 
 extern "C" fn vt_output_callback(

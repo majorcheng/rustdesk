@@ -123,6 +123,8 @@ pub struct Decoder {
     h264_ram: Option<HwRamDecoder>,
     #[cfg(feature = "hwcodec")]
     h265_ram: Option<HwRamDecoder>,
+    #[cfg(feature = "hwcodec")]
+    h265_i444: Option<super::hevc_i444::HevcI444Decoder>,
     #[cfg(feature = "vram")]
     h264_vram: Option<VRamDecoder>,
     #[cfg(feature = "vram")]
@@ -133,6 +135,9 @@ pub struct Decoder {
     h265_media_codec: MediaCodecDecoder,
     format: CodecFormat,
     valid: bool,
+    h265_is_i444: bool,
+    #[cfg(feature = "hwcodec")]
+    luid: Option<i64>,
     #[cfg(feature = "hwcodec")]
     i420: Vec<u8>,
 }
@@ -291,11 +296,25 @@ impl Encoder {
             })
             .map(|(_, s)| s.prefer)
             .collect();
+        #[allow(unused_mut)]
+        let mut h265_i444_useable = false;
+        #[cfg(target_os = "macos")]
+        if h265_useable && enable_hwcodec_option() {
+            h265_i444_useable = crate::quartz::vt_encoder::VtEncoder::is_i444_available()
+                && decodings.iter().all(|(_, s)| s.i444.h265);
+        }
         *USABLE_ENCODING.lock().unwrap() = Some(SupportedEncoding {
             vp8: vp8_useable,
             av1: av1_useable,
             h264: h264_useable,
             h265: h265_useable,
+            i444: Some(CodecAbility {
+                vp9: true,
+                av1: av1_useable,
+                h265: h265_i444_useable,
+                ..Default::default()
+            })
+            .into(),
             ..Default::default()
         });
         // find the most frequent preference
@@ -400,6 +419,9 @@ impl Encoder {
         if enable_hwcodec_option() {
             encoding.h264 |= crate::quartz::vt_encoder::VtEncoder::is_available(CodecFormat::H264);
             encoding.h265 |= crate::quartz::vt_encoder::VtEncoder::is_available(CodecFormat::H265);
+            if let Some(i444) = encoding.i444.as_mut() {
+                i444.h265 |= crate::quartz::vt_encoder::VtEncoder::is_i444_available();
+            }
         }
         encoding
     }
@@ -468,7 +490,11 @@ impl Encoder {
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(_) => false,
             #[cfg(target_os = "macos")]
-            EncoderCfg::VT(_) => false,
+            EncoderCfg::VT(vt) => {
+                vt.codec == CodecFormat::H265
+                    && crate::quartz::vt_encoder::VtEncoder::is_i444_available()
+                    && decodings.iter().all(|d| d.1.i444.h265)
+            }
         };
         prefer_i444 && i444_useable && !decodings.is_empty()
     }
@@ -539,13 +565,26 @@ impl Decoder {
                     0
                 };
         }
+        #[cfg(feature = "hwcodec")]
+        {
+            if decoding.ability_h265 > 0 && super::hevc_i444::HevcI444Decoder::is_supported() {
+                if let Some(i444) = decoding.i444.as_mut() {
+                    i444.h265 = true;
+                }
+            }
+        }
         for unsupported in mark_unsupported {
             match unsupported {
                 CodecFormat::VP8 => decoding.ability_vp8 = 0,
                 CodecFormat::VP9 => decoding.ability_vp9 = 0,
                 CodecFormat::AV1 => decoding.ability_av1 = 0,
                 CodecFormat::H264 => decoding.ability_h264 = 0,
-                CodecFormat::H265 => decoding.ability_h265 = 0,
+                CodecFormat::H265 => {
+                    decoding.ability_h265 = 0;
+                    if let Some(i444) = decoding.i444.as_mut() {
+                        i444.h265 = false;
+                    }
+                }
                 _ => {}
             }
         }
@@ -658,6 +697,8 @@ impl Decoder {
             h264_ram,
             #[cfg(feature = "hwcodec")]
             h265_ram,
+            #[cfg(feature = "hwcodec")]
+            h265_i444: None,
             #[cfg(feature = "vram")]
             h264_vram,
             #[cfg(feature = "vram")]
@@ -668,6 +709,9 @@ impl Decoder {
             h265_media_codec,
             format,
             valid,
+            h265_is_i444: false,
+            #[cfg(feature = "hwcodec")]
+            luid: _luid,
             #[cfg(feature = "hwcodec")]
             i420: vec![],
         }
@@ -748,6 +792,29 @@ impl Decoder {
             }
             #[cfg(any(feature = "hwcodec", feature = "vram"))]
             video_frame::Union::H265s(h265s) => {
+                if let Some(is_i444) = super::hevc_sps::detect_hevc_frames_i444(h265s) {
+                    self.h265_is_i444 = is_i444;
+                }
+                if self.h265_is_i444 {
+                    *chroma = Some(Chroma::I444);
+                    #[cfg(feature = "hwcodec")]
+                    {
+                        if self.h265_i444.is_none() {
+                            self.h265_i444 =
+                                Some(super::hevc_i444::HevcI444Decoder::new(self.luid)?);
+                        }
+                        if let Some(decoder) = &mut self.h265_i444 {
+                            return decoder.decode_frames(
+                                h265s,
+                                rgb,
+                                _texture,
+                                _pixelbuffer,
+                                convert_rgb,
+                            );
+                        }
+                    }
+                    return Err(anyhow!("don't support h265 4:4:4!"));
+                }
                 *chroma = Some(Chroma::I420);
                 #[cfg(feature = "vram")]
                 if let Some(decoder) = &mut self.h265_vram {

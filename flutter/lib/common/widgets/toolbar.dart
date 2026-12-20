@@ -1203,8 +1203,11 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
 
   // 444
   final codec_format = ffi.qualityMonitorModel.data.codecFormat;
+  final canH265I444 = codec_format == "H265" &&
+      bind.sessionGetToggleOptionSync(
+          sessionId: sessionId, arg: 'can-i444-h265');
   if (versionCmp(pi.version, "1.2.4") >= 0 &&
-      (codec_format == "AV1" || codec_format == "VP9")) {
+      (codec_format == "AV1" || codec_format == "VP9" || canH265I444)) {
     final option = 'i444';
     final value =
         bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);

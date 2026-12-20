@@ -226,6 +226,69 @@ fn ffmpeg() {
 }
 */
 
+fn gen_avcodec_i444_bindings(fallback_includes: &[PathBuf]) {
+    if env::var_os("CARGO_FEATURE_HWCODEC").is_none() {
+        return;
+    }
+    let includes = resolve_ffmpeg_includes(fallback_includes);
+    let src_dir = env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let out_dir = env::var_os("OUT_DIR").unwrap();
+    let header = Path::new(&src_dir)
+        .join("src")
+        .join("bindings")
+        .join("avcodec_i444_ffi.h");
+    println!("cargo:rerun-if-changed={}", header.display());
+
+    let mut b = bindgen::builder()
+        .header(header.to_str().unwrap())
+        .allowlist_type(
+            "^(AVCodec|AVCodecContext|AVPacket|AVFrame|AVBufferRef|AVHWDeviceContext|AVPixelFormat|AVHWDeviceType|AVColorSpace|AVColorRange)$",
+        )
+        .allowlist_var("^(AV_CODEC_FLAG_LOW_DELAY|FF_THREAD_SLICE)$")
+        .allowlist_function(
+            "^(avcodec_find_decoder_by_name|avcodec_alloc_context3|avcodec_open2|avcodec_send_packet|avcodec_receive_frame|avcodec_free_context|av_packet_alloc|av_packet_free|av_packet_unref|av_frame_alloc|av_frame_free|av_frame_unref|av_hwdevice_ctx_create|av_hwframe_transfer_data|av_buffer_ref|av_buffer_unref)$",
+        )
+        .rustified_enum("^(AVPixelFormat|AVHWDeviceType|AVColorSpace|AVColorRange)$")
+        .trust_clang_mangling(false)
+        .layout_tests(false)
+        .generate_comments(false);
+
+    for dir in &includes {
+        b = b.clang_arg(format!("-I{}", dir.display()));
+    }
+    b.generate()
+        .unwrap()
+        .write_to_file(Path::new(&out_dir).join("avcodec_i444_ffi.rs"))
+        .unwrap();
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-pkg-config"))]
+fn resolve_ffmpeg_includes(fallback_includes: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for lib_name in &["libavcodec", "libavutil"] {
+        if let Ok(lib) = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe(lib_name)
+        {
+            for p in lib.include_paths {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        fallback_includes.to_vec()
+    } else {
+        out
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "linux-pkg-config")))]
+fn resolve_ffmpeg_includes(fallback_includes: &[PathBuf]) -> Vec<PathBuf> {
+    fallback_includes.to_vec()
+}
+
 fn main() {
     // in this crate, these are also valid configurations
     println!("cargo:rustc-check-cfg=cfg(dxgi,quartz,x11)");
@@ -244,10 +307,11 @@ fn main() {
     env::remove_var("CARGO_CFG_TARGET_FEATURE");
     env::set_var("CARGO_CFG_TARGET_FEATURE", "crt-static");
 
-    find_package("libyuv");
+    let libyuv_includes = find_package("libyuv");
     gen_vcpkg_package("libvpx", "vpx_ffi.h", "vpx_ffi.rs", "^[vV].*");
     gen_vcpkg_package("aom", "aom_ffi.h", "aom_ffi.rs", "^(aom|AOM|OBU|AV1).*");
     gen_vcpkg_package("libyuv", "yuv_ffi.h", "yuv_ffi.rs", ".*");
+    gen_avcodec_i444_bindings(&libyuv_includes);
     // ffmpeg();
 
     if target_os == "ios" {

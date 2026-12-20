@@ -3658,6 +3658,8 @@ impl LoginConfigHandler {
             self.config.follow_remote_cursor.v
         } else if name == "follow-remote-window" {
             self.config.follow_remote_window.v
+        } else if name == "can-i444-h265" {
+            self.supported_encoding.i444.h265 && self.get_supported_decoding().i444.h265
         } else {
             !self.get_option(name).is_empty()
         }
