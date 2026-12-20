@@ -375,9 +375,8 @@ async fn handle_punch_datagram(
     }
     if ack.is_none() && !pkt.is_empty() {
         let acceptable = state.confirmed_peer == Some(from)
-            || (state.confirmed_peer.is_none()
-                && (state.targets.contains(&from)
-                    || (state.probes_seen > 0 && is_quic_initial_packet(pkt))));
+            || state.targets.contains(&from)
+            || ((state.probes_seen > 0 || state.acked) && is_quic_initial_packet(pkt));
         if acceptable {
             let use_quic = state.peer_quic || is_quic_initial_packet(pkt);
             log::debug!(

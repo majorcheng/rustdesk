@@ -74,3 +74,50 @@ async fn multi_punch_picks_live_candidate_and_learns_prflx() {
     assert!(listen_res.use_quic);
     assert_eq!(listen_res.first_packet.unwrap().len(), 1200);
 }
+
+#[tokio::test]
+async fn multi_punch_accepts_quic_initial_from_asymmetric_snat_prflx_when_confirmed_on_other_path()
+{
+    let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let a_path1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let a_path2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let b_addr = b.local_addr().unwrap();
+    let path1_addr = a_path1.local_addr().unwrap();
+    let path2_addr = a_path2.local_addr().unwrap();
+
+    let b_clone = b.clone();
+    let listener = tokio::spawn(async move {
+        punch_udp_multi(b_clone, &[path1_addr], true, Duration::from_secs(2))
+            .await
+            .unwrap()
+    });
+
+    // Path 1 answers the listener's probe so listener locks `confirmed_peer = Some(path1_addr)`.
+    let mut buf = [0u8; 256];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(1), a_path1.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let b_tid = punch_tid(&buf[..n], &PUNCH_PROBE).expect("probe from listener");
+    a_path1
+        .send_to(&punch_packet(&PUNCH_ACK, b_tid ^ PUNCH_QUIC_ACK_XOR), from)
+        .await
+        .unwrap();
+
+    // Path 2 simulates an asymmetric SNAT egress sending the connector's probe and QUIC Initial.
+    let winner = punch_udp_multi(a_path2.clone(), &[b_addr], false, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(winner.peer_addr, b_addr);
+    assert!(winner.use_quic);
+
+    let mut fake_initial = vec![0u8; 1200];
+    fake_initial[0] = 0xc3;
+    fake_initial[1..5].copy_from_slice(&[0, 0, 0, 1]);
+    a_path2.send_to(&fake_initial, b_addr).await.unwrap();
+
+    let listen_res = listener.await.unwrap();
+    assert_eq!(listen_res.peer_addr, path2_addr);
+    assert!(listen_res.use_quic);
+    assert_eq!(listen_res.first_packet.unwrap().len(), 1200);
+}
