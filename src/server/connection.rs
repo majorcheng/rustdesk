@@ -3696,7 +3696,7 @@ impl Connection<'_> {
                     if self.peer_keyboard_enabled() {
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
-                        input_service::note_heartbeat_key(self.inner.id(), me.down, me.press);
+                        input_service::note_heartbeat_key(self.inner.id(), &me);
 
                         let key = match me.mode.enum_value() {
                             Ok(KeyboardMode::Map) => {

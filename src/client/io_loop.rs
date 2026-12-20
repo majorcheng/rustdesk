@@ -112,6 +112,7 @@ pub struct Remote<T: InvokeUiSession> {
     last_unsynced_move: Option<MouseEvent>,
     held_mouse_buttons: u8,
     held_keys: HashSet<u64>,
+    heartbeat_active: bool,
 }
 
 #[derive(Default)]
@@ -174,6 +175,7 @@ impl<T: InvokeUiSession> Remote<T> {
             last_unsynced_move: None,
             held_mouse_buttons: 0,
             held_keys: Default::default(),
+            heartbeat_active: false,
         }
     }
 
@@ -339,6 +341,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.last_unsynced_move = None;
                 self.held_mouse_buttons = 0;
                 self.held_keys.clear();
+                self.heartbeat_active = false;
                 let mut reliable_gap_timer =
                     crate::rustdesk_interval(time::interval(Duration::from_millis(30)));
                 reliable_gap_timer.tick().await;
@@ -445,14 +448,20 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                             }
                         }
-                        _ = heartbeat_timer.tick(), if self.is_connected && self.peer_info.support_input_heartbeat && (self.held_mouse_buttons != 0 || !self.held_keys.is_empty()) => {
+                        _ = heartbeat_timer.tick(), if self.is_connected && self.peer_info.support_input_heartbeat && (self.held_mouse_buttons != 0 || !self.held_keys.is_empty() || self.heartbeat_active) => {
                             let mask = (self.held_mouse_buttons as u32)
                                 | if self.held_keys.is_empty() { 0 } else { 0x100 };
                             let mut misc = Misc::new();
                             misc.set_input_heartbeat(mask);
                             let mut hb = Message::new();
                             hb.set_misc(misc);
-                            self.send_datagram_or_reliable(&hb, &mut peer).await;
+                            if mask != 0 {
+                                self.heartbeat_active = true;
+                                self.send_datagram_or_reliable(&hb, &mut peer).await;
+                            } else {
+                                self.heartbeat_active = false;
+                                allow_err!(self.send_msg(&mut peer, &hb).await);
+                            }
                         }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
@@ -569,6 +578,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.last_unsynced_move = None;
                 self.held_mouse_buttons = 0;
                 self.held_keys.clear();
+                self.heartbeat_active = false;
                 // End the relay leg with the session. Left open by a lingering stream, the
                 // connection keeps the peer's slots (privacy mode ownership among them) until
                 // the relay's write timeout notices.
@@ -3395,12 +3405,21 @@ impl RemoveJob {
     }
 }
 
-fn key_event_token(ke: &KeyEvent) -> Option<u64> {
+pub(crate) fn key_event_token(ke: &KeyEvent) -> Option<u64> {
     let tag: u64 = match &ke.union {
-        Some(key_event::Union::ControlKey(ck)) => (1u64 << 56) | (ck.value() as u32 as u64),
-        Some(key_event::Union::Chr(c)) => (2u64 << 56) | (*c as u64),
-        Some(key_event::Union::Unicode(u)) => (3u64 << 56) | (*u as u64),
-        Some(key_event::Union::Win2winHotkey(w)) => (4u64 << 56) | (*w as u64),
+        Some(key_event::Union::ControlKey(ck)) => match ck.enum_value() {
+            Ok(ControlKey::LockScreen | ControlKey::CtrlAltDel) => return None,
+            _ => (1u64 << 56) | (ck.value() as u32 as u64),
+        },
+        Some(key_event::Union::Chr(c)) => {
+            let code = if ke.mode.enum_value() == Ok(KeyboardMode::Legacy) {
+                char::from_u32(*c).map_or(*c, |ch| ch.to_ascii_lowercase() as u32)
+            } else {
+                *c
+            };
+            (2u64 << 56) | (code as u64)
+        }
+        Some(key_event::Union::Win2winHotkey(w)) => (4u64 << 56) | ((*w >> 16) as u64),
         _ => return None,
     };
     Some(tag | ((ke.mode.value() as u32 as u64) << 48))

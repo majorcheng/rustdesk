@@ -19,6 +19,7 @@ use scrap::wayland::pipewire::RDP_SESSION_INFO;
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
 use std::{
+    collections::HashSet,
     convert::TryFrom,
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, Ordering},
@@ -963,11 +964,12 @@ const HEARTBEAT_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(500);
 const HEARTBEAT_POLL_ACTIVE: Duration = Duration::from_millis(100);
 const HEARTBEAT_POLL_IDLE: Duration = Duration::from_millis(500);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct HeartbeatEntry {
     last_seen: Instant,
     buttons_down: u8,
     keys_held: bool,
+    held_keys: HashSet<u64>,
 }
 
 #[derive(Default)]
@@ -977,14 +979,19 @@ struct HeartbeatWatchdog {
 
 impl HeartbeatWatchdog {
     fn note_heartbeat(&mut self, conn: i32, mask: u32, now: Instant) {
-        self.conns.insert(
-            conn,
-            HeartbeatEntry {
-                last_seen: now,
-                buttons_down: (mask & 0xFF) as u8,
-                keys_held: (mask & 0x100) != 0,
-            },
-        );
+        let hb_keys = (mask & 0x100) != 0;
+        let entry = self.conns.entry(conn).or_insert_with(|| HeartbeatEntry {
+            last_seen: now,
+            buttons_down: 0,
+            keys_held: false,
+            held_keys: HashSet::new(),
+        });
+        entry.last_seen = now;
+        entry.buttons_down = (mask & 0xFF) as u8;
+        entry.keys_held = hb_keys;
+        if !hb_keys {
+            entry.held_keys.clear();
+        }
     }
 
     fn note_mouse(&mut self, conn: i32, evt: &MouseEvent, now: Instant) {
@@ -1001,13 +1008,21 @@ impl HeartbeatWatchdog {
         }
     }
 
-    fn note_key(&mut self, conn: i32, down: bool, press: bool, now: Instant) {
+    fn note_key(&mut self, conn: i32, evt: &KeyEvent, now: Instant) {
         let Some(entry) = self.conns.get_mut(&conn) else {
             return;
         };
         entry.last_seen = now;
-        if down && !press {
-            entry.keys_held = true;
+        if let Some(tok) = crate::client::io_loop::key_event_token(evt) {
+            if evt.down && !evt.press {
+                entry.held_keys.insert(tok);
+                entry.keys_held = true;
+            } else if !evt.down && !evt.press {
+                entry.held_keys.remove(&tok);
+                if entry.held_keys.is_empty() {
+                    entry.keys_held = false;
+                }
+            }
         }
     }
 
@@ -1032,6 +1047,7 @@ impl HeartbeatWatchdog {
                 expired.push((conn, entry.buttons_down, entry.keys_held));
                 entry.buttons_down = 0;
                 entry.keys_held = false;
+                entry.held_keys.clear();
             }
         }
         expired
@@ -1111,9 +1127,9 @@ pub fn note_heartbeat_mouse(conn: i32, evt: &MouseEvent) {
     }
 }
 
-pub fn note_heartbeat_key(conn: i32, down: bool, press: bool) {
+pub fn note_heartbeat_key(conn: i32, evt: &KeyEvent) {
     if let Ok(mut wd) = HEARTBEAT_WATCHDOG.lock() {
-        wd.note_key(conn, down, press, Instant::now());
+        wd.note_key(conn, evt, Instant::now());
     }
 }
 
@@ -3034,6 +3050,92 @@ mod cursor_shape_tests {
         assert_eq!(expired, vec![(2, MOUSE_BUTTON_LEFT as u8, true)]);
         // Once released, it does not fire repeatedly.
         assert!(wd.collect_expired(t0 + Duration::from_secs(2)).is_empty());
+    }
+
+    #[test]
+    fn heartbeat_watchdog_clears_keys_on_key_up_and_zero_heartbeat() {
+        let t0 = Instant::now();
+        let mut wd = HeartbeatWatchdog::default();
+
+        let make_map_key = |chr: u32, down: bool| {
+            let mut ke = KeyEvent::new();
+            ke.mode = KeyboardMode::Map.into();
+            ke.down = down;
+            ke.set_chr(chr);
+            ke
+        };
+
+        // 1. First-hold case: heartbeat arrives before key-up -> key-up clears keys_held immediately.
+        wd.note_heartbeat(2, 0x100, t0);
+        wd.note_key(2, &make_map_key(10, false), t0 + Duration::from_millis(30));
+        assert!(wd.collect_expired(t0 + Duration::from_secs(1)).is_empty());
+
+        // 2. Multi-key hold: Shift + A held -> releasing A keeps keys_held until Shift is released.
+        let shift_down = make_map_key(56, true);
+        let shift_up = make_map_key(56, false);
+        let a_down = make_map_key(0, true);
+        let a_up = make_map_key(0, false);
+
+        wd.note_key(2, &shift_down, t0 + Duration::from_secs(2));
+        wd.note_key(2, &a_down, t0 + Duration::from_millis(2010));
+        wd.note_heartbeat(2, 0x100, t0 + Duration::from_millis(2050));
+        wd.note_key(2, &a_up, t0 + Duration::from_millis(2080));
+        // Shift is still held -> fires after 500ms silence.
+        assert_eq!(
+            wd.collect_expired(t0 + Duration::from_millis(2080) + HEARTBEAT_WATCHDOG_TIMEOUT),
+            vec![(2, 0, true)]
+        );
+
+        // Releasing both keys clears immediately without firing.
+        wd.note_key(2, &shift_down, t0 + Duration::from_secs(4));
+        wd.note_key(2, &a_down, t0 + Duration::from_millis(4010));
+        wd.note_key(2, &a_up, t0 + Duration::from_millis(4060));
+        wd.note_key(2, &shift_up, t0 + Duration::from_millis(4090));
+        assert!(wd.collect_expired(t0 + Duration::from_secs(5)).is_empty());
+
+        // Closing zero heartbeat clears stale state even if key-up was missed or reordered.
+        wd.note_heartbeat(2, 0x100, t0 + Duration::from_secs(6));
+        wd.note_heartbeat(2, 0, t0 + Duration::from_millis(6050));
+        assert!(wd.collect_expired(t0 + Duration::from_secs(7)).is_empty());
+
+        // 3. Token normalization checks.
+        let mut w_down = KeyEvent::new();
+        w_down.mode = KeyboardMode::Translate.into();
+        w_down.down = true;
+        w_down.set_win2win_hotkey((0x41 << 16) | 0x61);
+        let mut w_up = KeyEvent::new();
+        w_up.mode = KeyboardMode::Translate.into();
+        w_up.down = false;
+        w_up.set_win2win_hotkey(0x41 << 16);
+        assert_eq!(
+            crate::client::io_loop::key_event_token(&w_down),
+            crate::client::io_loop::key_event_token(&w_up)
+        );
+
+        let mut leg_down = KeyEvent::new();
+        leg_down.mode = KeyboardMode::Legacy.into();
+        leg_down.down = true;
+        leg_down.set_chr('A' as u32);
+        let mut leg_up = KeyEvent::new();
+        leg_up.mode = KeyboardMode::Legacy.into();
+        leg_up.down = false;
+        leg_up.set_chr('a' as u32);
+        assert_eq!(
+            crate::client::io_loop::key_event_token(&leg_down),
+            crate::client::io_loop::key_event_token(&leg_up)
+        );
+
+        let mut lock = KeyEvent::new();
+        lock.mode = KeyboardMode::Legacy.into();
+        lock.down = true;
+        lock.set_control_key(ControlKey::LockScreen);
+        assert_eq!(crate::client::io_loop::key_event_token(&lock), None);
+
+        let mut uni = KeyEvent::new();
+        uni.mode = KeyboardMode::Legacy.into();
+        uni.down = true;
+        uni.set_unicode('中' as u32);
+        assert_eq!(crate::client::io_loop::key_event_token(&uni), None);
     }
 }
 
