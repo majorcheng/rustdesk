@@ -1662,7 +1662,7 @@ fn get_after_install(
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
     // MSI and EXE installations use different registry layouts, so MSI-to-EXE upgrades are not supported.
-    let (installed_subkey, _, _, _) = get_install_info();
+    let (installed_subkey, installed_path, _, _) = get_install_info();
     if get_windows_installer_state(&installed_subkey)? == Some(true) {
         bail!("Cannot install the EXE package over an existing MSI installation");
     }
@@ -1674,6 +1674,9 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
         path = _path;
     } else {
         exe = exe.replace(&_path, &path);
+    }
+    if cur_exe_is_in_dir(&installed_path) || cur_exe_is_in_dir(&path) {
+        bail!("Cannot run installation from the installation directory");
     }
     let mut version_major = "0";
     let mut version_minor = "0";
@@ -3549,6 +3552,9 @@ pub fn update_me(debug: bool) -> ResultType<()> {
     if !is_installed {
         bail!("{} is not installed.", &app_name);
     }
+    if cur_exe_is_in_dir(&path) {
+        bail!("Cannot run update from the installation directory");
+    }
     let is_msi = is_msi_installed().ok();
     let reg_msi_key = get_reg_msi_key(&subkey, is_msi)?;
 
@@ -4825,6 +4831,39 @@ pub fn is_cur_exe_the_installed() -> bool {
     }
     let path = path.to_string_lossy().to_lowercase();
     path == exe.to_lowercase()
+}
+
+fn cur_exe_is_in_dir(target_dir: &str) -> bool {
+    if target_dir.is_empty() {
+        return false;
+    }
+    let Ok(mut cur_exe) = std::env::current_exe() else {
+        return false;
+    };
+    if let Ok(linked) = cur_exe.read_link() {
+        cur_exe = linked;
+    }
+    if super::is_windows_exe_in_dir(&cur_exe.to_string_lossy(), target_dir) {
+        return true;
+    }
+    let (Some(cur_dir), Ok(target_canon)) = (cur_exe.parent(), std::fs::canonicalize(target_dir))
+    else {
+        return false;
+    };
+    let Ok(cur_canon) = std::fs::canonicalize(cur_dir) else {
+        return false;
+    };
+    let a = super::normalize_windows_dir_key(&cur_canon.to_string_lossy());
+    let b = super::normalize_windows_dir_key(&target_canon.to_string_lossy());
+    !a.is_empty() && a == b
+}
+
+pub fn is_cur_exe_in_install_dir() -> bool {
+    let (_, path, _, exe) = get_install_info();
+    if std::fs::metadata(&exe).is_err() {
+        return false;
+    }
+    cur_exe_is_in_dir(&path)
 }
 
 #[cfg(not(target_pointer_width = "64"))]

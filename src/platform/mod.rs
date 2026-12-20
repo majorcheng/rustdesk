@@ -253,10 +253,39 @@ pub fn get_pids_of_process_with_first_arg<S1: AsRef<str>, S2: AsRef<str>>(
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_dir_key(dir: &str) -> String {
+    let mut s = dir.trim().replace('/', "\\").to_lowercase();
+    if let Some(rest) = s.strip_prefix("\\\\?\\unc\\") {
+        s = format!("\\\\{rest}");
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_owned();
+    }
+    while s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_exe_in_dir(exe_path: &str, dir: &str) -> bool {
+    let normalized_exe = exe_path.trim().replace('/', "\\");
+    let Some((parent, file_name)) = normalized_exe.rsplit_once('\\') else {
+        return false;
+    };
+    if file_name.is_empty() {
+        return false;
+    }
+    let exe_dir = normalize_windows_dir_key(parent);
+    let target_dir = normalize_windows_dir_key(dir);
+    !exe_dir.is_empty() && exe_dir == target_dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn install_app_names_enforce_ascii_command_safety() {
         for app_name in [
@@ -278,5 +307,40 @@ mod tests {
         assert!(validate_install_app_name("-RustDesk").is_ok());
         #[cfg(target_os = "macos")]
         assert!(validate_install_app_name("-RustDesk").is_err());
+    }
+
+    #[test]
+    fn windows_exe_dir_matching_handles_casing_prefixes_and_separators() {
+        let install_dir = r"C:\Program Files\RustDesk";
+        assert!(is_windows_exe_in_dir(
+            r"C:\Program Files\RustDesk\RustDesk.exe",
+            install_dir
+        ));
+        assert!(is_windows_exe_in_dir(
+            r"c:/program files/rustdesk/rustdesk.exe",
+            r"C:\Program Files\RustDesk\"
+        ));
+        assert!(is_windows_exe_in_dir(
+            r"\\?\C:\Program Files\RustDesk\RustDesk.exe",
+            install_dir
+        ));
+        assert!(is_windows_exe_in_dir(
+            r"\\?\UNC\srv\share\RustDesk\RustDesk.exe",
+            r"\\srv\share\RustDesk"
+        ));
+        assert!(!is_windows_exe_in_dir(
+            r"C:\Program Files\RustDesk2\RustDesk.exe",
+            install_dir
+        ));
+        assert!(!is_windows_exe_in_dir(
+            r"D:\Downloads\rustdesk-1.5.5.exe",
+            install_dir
+        ));
+        assert!(!is_windows_exe_in_dir("", install_dir));
+        assert!(!is_windows_exe_in_dir("RustDesk.exe", install_dir));
+        assert!(!is_windows_exe_in_dir(
+            r"C:\Program Files\RustDesk\",
+            install_dir
+        ));
     }
 }
