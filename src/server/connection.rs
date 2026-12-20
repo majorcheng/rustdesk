@@ -320,6 +320,9 @@ pub struct ConnInner {
     tx_video: Option<Sender>,
     /// Datagram channel of a QUIC relay connection; media may bypass the streams above.
     quic: Option<Arc<crate::relay_media::MediaPath>>,
+    /// Shared override populated when a relayed session upgrades in-band to Direct QUIC,
+    /// so cloned subscribers (such as cursor position) switch without re-subscribing.
+    upgraded_quic: Arc<Mutex<Option<Arc<crate::relay_media::MediaPath>>>>,
 }
 
 struct InputMouse {
@@ -556,6 +559,10 @@ pub struct Connection<'a> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
+    upgrade_tx: mpsc::UnboundedSender<
+        hbb_common::tokio::sync::oneshot::Receiver<crate::quic_upgrade::UpgradedMedia>,
+    >,
+    upgrade_attempted: bool,
 }
 
 impl ConnInner {
@@ -565,7 +572,13 @@ impl ConnInner {
             tx,
             tx_video,
             quic: None,
+            upgraded_quic: Default::default(),
         }
+    }
+
+    fn set_quic(&mut self, path: Arc<crate::relay_media::MediaPath>) {
+        self.quic = Some(path.clone());
+        *self.upgraded_quic.lock().unwrap() = Some(path);
     }
 }
 
@@ -580,7 +593,8 @@ impl Subscriber for ConnInner {
         // Cursor position is state that the next update replaces, and it fits one datagram. On
         // the reliable stream it would wait behind a key frame, which is what makes the remote
         // cursor stutter while the pointer moves.
-        if let Some(path) = self.quic.as_ref() {
+        let upgraded = self.upgraded_quic.lock().unwrap().clone();
+        if let Some(path) = upgraded.as_ref().or(self.quic.as_ref()) {
             if matches!(&msg.union, Some(message::Union::CursorPosition(_))) {
                 if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(&*msg) {
                     if path.send_message(&bytes) {
@@ -712,6 +726,12 @@ impl Connection<'_> {
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;
         });
+        let (upgrade_tx, mut upgrade_req_rx) = mpsc::unbounded_channel();
+        let mut upgrade_rx: Option<
+            hbb_common::tokio::sync::oneshot::Receiver<crate::quic_upgrade::UpgradedMedia>,
+        > = None;
+        let mut upgraded_media_keepalive: Option<crate::quic_upgrade::UpgradedKeepAlive> = None;
+        let mut prev_rx_message: Option<mpsc::Receiver<Vec<u8>>> = None;
         // The pump owns the stream: a clipboard file chunk waits for flow control as long as the
         // peer takes to read, and this loop blocked there stops sending video and reading input.
         let (bulk_sink, bulk_events) = match clip {
@@ -730,6 +750,7 @@ impl Connection<'_> {
                 tx: Some(tx),
                 tx_video: Some(tx_video),
                 quic,
+                upgraded_quic: Default::default(),
             },
             require_2fa: crate::auth_2fa::get_2fa(None),
             awaiting_2fa: false,
@@ -829,6 +850,8 @@ impl Connection<'_> {
             terminal_generic_service: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
+            upgrade_tx,
+            upgrade_attempted: false,
         };
         let addr = hbb_common::try_into_v4(addr);
         if !conn.on_open(addr).await {
@@ -1212,6 +1235,30 @@ impl Connection<'_> {
                         _ => {}
                     }
                 },
+                Some(new_rx) = upgrade_req_rx.recv() => {
+                    upgrade_rx = Some(new_rx);
+                },
+                Some(upgraded) = crate::quic_upgrade::poll_oneshot(&mut upgrade_rx) => {
+                    let (media, _rx_media_unused, new_rx_message, remote_addr, keepalive) =
+                        upgraded.into_parts();
+                    conn.inner.set_quic(media);
+                    prev_rx_message = Some(std::mem::replace(&mut rx_message, new_rx_message));
+                    upgraded_media_keepalive = Some(keepalive);
+                    log::info!(
+                        "#{} upgraded session media in-band to Direct QUIC ({})",
+                        id,
+                        remote_addr
+                    );
+                },
+                Some(first_bytes) = crate::quic_upgrade::recv_opt_msg(&mut prev_rx_message) => {
+                    last_recv_time = Instant::now();
+                    conn.session_last_recv_time
+                        .as_mut()
+                        .map(|t| *t.lock().unwrap() = Instant::now());
+                    if let Some(prev) = prev_rx_message.as_mut() {
+                        conn.handle_datagram_messages(first_bytes, prev);
+                    }
+                },
                 Some(first_bytes) = rx_message.recv() => {
                     last_recv_time = Instant::now();
                     conn.session_last_recv_time
@@ -1527,6 +1574,9 @@ impl Connection<'_> {
             try_stop_record_cursor_pos();
         }
         conn.on_close("End", true).await;
+        if let Some(upgraded) = upgraded_media_keepalive.take() {
+            upgraded.close().await;
+        }
         log::info!("#{} connection loop exited", id);
         let close_timeout = if conn.sent_final_message {
             peer_close_timeout(conn.stream, is_kcp, manual_disconnect, conn.authorized)
@@ -2448,6 +2498,7 @@ impl Connection<'_> {
             terminal,
             request_key_frame: true,
             input_heartbeat: true,
+            direct_quic_upgrade: true,
             ..Default::default()
         })
         .into();
@@ -4337,6 +4388,20 @@ impl Connection<'_> {
                                 .lock()
                                 .unwrap()
                                 .user_frame_loss(self.inner.id(), lost);
+                        }
+                    }
+                    Some(misc::Union::DirectQuicOffer(offer)) => {
+                        if self.authorized
+                            && !self.upgrade_attempted
+                            && self.port_forward_socket.is_none()
+                        {
+                            self.upgrade_attempted = true;
+                            if let Some((answer_msg, rx)) =
+                                crate::quic_upgrade::handle_server_offer(offer)
+                            {
+                                let _ = self.upgrade_tx.send(rx);
+                                self.send(answer_msg).await;
+                            }
                         }
                     }
                     Some(misc::Union::VideoReceived(_)) => {

@@ -57,6 +57,10 @@ pub(crate) fn cert_fingerprint(der: &[u8]) -> String {
     format!("quic-sha256:{}", STANDARD.encode(Sha256::digest(der)))
 }
 
+pub(crate) fn local_cert_fingerprint() -> ResultType<String> {
+    Ok(server_identity()?.fingerprint.clone())
+}
+
 struct DirectIdentity {
     server_config: ServerConfig,
     fingerprint: String,

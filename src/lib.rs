@@ -81,5 +81,7 @@ mod bulk_stream;
 mod kcp_stream;
 mod quic_direct;
 mod quic_relay;
+pub mod quic_upgrade;
 mod relay_datagram;
 mod relay_media;
+pub mod udp_candidates;

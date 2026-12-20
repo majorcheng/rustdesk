@@ -111,6 +111,8 @@ message Features {
   bool request_key_frame = 1001;
   // The peer handles `Misc.input_heartbeat` and `Misc.video_frame_loss`.
   bool input_heartbeat = 1002;
+  // The peer supports in-band Relay -> Direct QUIC media upgrade (`Misc.direct_quic_offer`).
+  bool direct_quic_upgrade = 1003;
 }
 
 message CodecAbility {
@@ -845,6 +847,18 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+message DirectQuicOffer {
+  uint64 token = 1;
+  repeated bytes candidates = 2;
+  bytes auth_secret = 3;
+}
+
+message DirectQuicAnswer {
+  uint64 token = 1;
+  repeated bytes candidates = 2;
+  string cert_fingerprint = 3;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -897,6 +911,9 @@ message Misc {
     uint32 input_heartbeat = 1002;
     // Post-FEC unrecovered video frames observed by the receiver since the previous report.
     uint32 video_frame_loss = 1003;
+    // In-band Relay -> Direct QUIC media hot-upgrade handshake over the encrypted session stream.
+    DirectQuicOffer direct_quic_offer = 1004;
+    DirectQuicAnswer direct_quic_answer = 1005;
   }
 }
 

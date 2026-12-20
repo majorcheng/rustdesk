@@ -113,6 +113,9 @@ pub struct Remote<T: InvokeUiSession> {
     held_mouse_buttons: u8,
     held_keys: HashSet<u64>,
     heartbeat_active: bool,
+    quic_upgrade: crate::quic_upgrade::ClientUpgradeState,
+    upgrade_offered: bool,
+    is_direct_session: bool,
 }
 
 #[derive(Default)]
@@ -123,6 +126,7 @@ struct ParsedPeerInfo {
     support_view_camera: bool,
     support_terminal: bool,
     support_input_heartbeat: bool,
+    support_direct_quic_upgrade: bool,
 }
 
 impl ParsedPeerInfo {
@@ -176,6 +180,9 @@ impl<T: InvokeUiSession> Remote<T> {
             held_mouse_buttons: 0,
             held_keys: Default::default(),
             heartbeat_active: false,
+            quic_upgrade: Default::default(),
+            upgrade_offered: false,
+            is_direct_session: false,
         }
     }
 
@@ -222,7 +229,7 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok(((mut peer, mut direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
                 self.handler
                     .connection_round_state
                     .lock()
@@ -312,7 +319,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut _media_tx = None;
                 // Keep `media_path` alive for the whole loop: it owns the quinn Endpoint,
                 // which closes all QUIC streams when dropped.
-                let (media_path, mut rx_media, mut rx_message) =
+                let (mut media_path, mut rx_media, mut rx_message) =
                     match crate::relay_media::take_incoming(peer.local_addr()) {
                         Some((rx, messages, path)) => (Some(path), rx, messages),
                         None => {
@@ -322,6 +329,14 @@ impl<T: InvokeUiSession> Remote<T> {
                             (None, rx, messages)
                         }
                     };
+                let mut retired_relay_media: Option<Arc<crate::relay_media::MediaPath>> = None;
+                let mut _upgraded_keepalive: Option<crate::quic_upgrade::UpgradedKeepAlive> = None;
+                let mut prev_rx_media: Option<mpsc::Receiver<crate::relay_datagram::Complete>> =
+                    None;
+                let mut prev_rx_message: Option<mpsc::Receiver<Vec<u8>>> = None;
+                self.is_direct_session = direct;
+                self.upgrade_offered = false;
+                self.quic_upgrade = Default::default();
                 // Opened during the handshake on a relay connection of its own; the controlled
                 // side offers it before the session starts, so nothing has to be re-routed later.
                 // Its pump owns the stream, so neither a slow peer nor a stalled write reaches
@@ -404,6 +419,43 @@ impl<T: InvokeUiSession> Remote<T> {
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
                                 }
                                 break;
+                            }
+                        }
+                        Some(upgraded) = self.quic_upgrade.poll() => {
+                            let (media, new_rx_media, new_rx_message, remote_addr, keepalive) =
+                                upgraded.into_parts();
+                            retired_relay_media = media_path.replace(media.clone());
+                            self.media_path = Some(media);
+                            prev_rx_media =
+                                Some(std::mem::replace(&mut rx_media, new_rx_media));
+                            prev_rx_message =
+                                Some(std::mem::replace(&mut rx_message, new_rx_message));
+                            _upgraded_keepalive = Some(keepalive);
+                            direct = true;
+                            self.is_direct_session = true;
+                            self.handler.set_connection_type(is_secured, true, "QUIC");
+                            log::info!(
+                                "Upgraded relayed session media in-band to Direct QUIC ({})",
+                                remote_addr
+                            );
+                        }
+                        Some(frame) = crate::quic_upgrade::recv_opt_media(&mut prev_rx_media) => {
+                            last_recv_time = Instant::now();
+                            if !received {
+                                received = true;
+                                self.handler.update_received(true);
+                            }
+                            self.data_count.fetch_add(frame.payload.len(), Ordering::Relaxed);
+                            if !self.handle_msg_from_peer(&frame.payload, frame.gap, &mut peer).await {
+                                break
+                            }
+                        }
+                        Some(bytes) = crate::quic_upgrade::recv_opt_msg(&mut prev_rx_message) => {
+                            last_recv_time = Instant::now();
+                            if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                                if let Some(message::Union::CursorPosition(cp)) = msg.union {
+                                    self.handler.set_cursor_position(cp);
+                                }
                             }
                         }
                         Some(frame) = rx_media.recv() => {
@@ -583,6 +635,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 // connection keeps the peer's slots (privacy mode ownership among them) until
                 // the relay's write timeout notices.
                 if let Some(path) = media_path.as_ref() {
+                    path.close().await;
+                }
+                if let Some(path) = retired_relay_media.take() {
                     path.close().await;
                 }
                 // Stop client audio server.
@@ -2095,6 +2150,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.load_last_jobs();
                             }
 
+                            if !self.is_connected
+                                && !self.is_direct_session
+                                && !self.upgrade_offered
+                                && self.peer_info.support_direct_quic_upgrade
+                                && !self.handler.is_force_relay()
+                                && !config::Config::is_proxy()
+                            {
+                                self.upgrade_offered = true;
+                                if let Some(offer_msg) =
+                                    crate::quic_upgrade::begin_client_offer(&mut self.quic_upgrade)
+                                {
+                                    allow_err!(peer.send(&offer_msg).await);
+                                }
+                            }
+
                             self.is_connected = true;
                         }
                         _ => {}
@@ -2751,6 +2821,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
                     }
+                    Some(misc::Union::DirectQuicAnswer(ans)) => {
+                        crate::quic_upgrade::handle_client_answer(&mut self.quic_upgrade, ans);
+                    }
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
@@ -2876,6 +2949,7 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Some(features) = pi.features.as_ref() {
             self.peer_info.support_terminal = features.terminal;
             self.peer_info.support_input_heartbeat = features.input_heartbeat;
+            self.peer_info.support_direct_quic_upgrade = features.direct_quic_upgrade;
         }
 
         if let Ok(platform_additions) =

@@ -1363,10 +1363,7 @@ pub fn get_webrtc_enabled() -> bool {
 
 pub fn get_local_option(key: &str) -> String {
     let v = LocalConfig::get_option(key);
-    if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
-        || key == keys::OPTION_ENABLE_WEBRTC
-    {
+    if key == keys::OPTION_ENABLE_WEBRTC {
         if v.is_empty() {
             if !is_public(&Config::get_rendezvous_server()) {
                 return "N".to_owned();
@@ -2906,11 +2903,11 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 // probe. The punch it replaces sent a zero-length datagram and called the hole open on whatever
 // arrived next - which the rendezvous NAT test's own leftover replies satisfied instantly, so the
 // retry loop below never actually ran and its success meant nothing.
-const PUNCH_PROBE: [u8; 4] = *b"RDP?";
-const PUNCH_ACK: [u8; 4] = *b"RDP!";
+pub(crate) const PUNCH_PROBE: [u8; 4] = *b"RDP?";
+pub(crate) const PUNCH_ACK: [u8; 4] = *b"RDP!";
 const PUNCH_PACKET_LEN: usize = 12;
 const PUNCH_QUIC_TAG: u32 = 0x5244_5131;
-const PUNCH_QUIC_ACK_XOR: u64 = 0x0000_0000_5155_4943;
+pub(crate) const PUNCH_QUIC_ACK_XOR: u64 = 0x0000_0000_5155_4943;
 
 fn mix32(mut x: u32) -> u32 {
     x ^= x >> 16;
@@ -2920,19 +2917,19 @@ fn mix32(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
-fn make_quic_punch_tid(rand_hi: u32) -> u64 {
+pub(crate) fn make_quic_punch_tid(rand_hi: u32) -> u64 {
     let hi = if rand_hi == 0 { 1 } else { rand_hi };
     let lo = mix32(hi) ^ PUNCH_QUIC_TAG;
     ((hi as u64) << 32) | (lo as u64)
 }
 
-fn is_quic_punch_tid(tid: u64) -> bool {
+pub(crate) fn is_quic_punch_tid(tid: u64) -> bool {
     let hi = (tid >> 32) as u32;
     let lo = tid as u32;
     hi != 0 && (mix32(hi) ^ PUNCH_QUIC_TAG) == lo
 }
 
-fn is_quic_initial_packet(buf: &[u8]) -> bool {
+pub(crate) fn is_quic_initial_packet(buf: &[u8]) -> bool {
     buf.len() >= 1200 && (buf[0] & 0xf0) == 0xc0 && buf[1..5] == [0, 0, 0, 1]
 }
 
@@ -2951,14 +2948,14 @@ pub struct UdpPunchNegotiated {
     pub first_packet: Option<bytes::BytesMut>,
 }
 
-fn punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_PACKET_LEN] {
+pub(crate) fn punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_PACKET_LEN] {
     let mut packet = [0u8; PUNCH_PACKET_LEN];
     packet[..4].copy_from_slice(tag);
     packet[4..].copy_from_slice(&tid.to_le_bytes());
     packet
 }
 
-fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
+pub(crate) fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     if packet.len() != PUNCH_PACKET_LEN || packet[..4] != tag[..] {
         return None;
     }

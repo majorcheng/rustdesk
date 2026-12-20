@@ -732,6 +732,7 @@ impl RendezvousMediator {
             false,
             Default::default(),
             String::new(),
+            Vec::new(),
             meta,
         )
         .await
@@ -747,6 +748,7 @@ impl RendezvousMediator {
         initiate: bool,
         socket_addr_v6: bytes::Bytes,
         webrtc_sdp_answer: String,
+        local_udp_candidates: Vec<SocketAddr>,
         meta: ConnectionMeta,
     ) -> ResultType<()> {
         let peer_addr = AddrMangle::decode(&socket_addr);
@@ -787,6 +789,7 @@ impl RendezvousMediator {
             rr.relay_server = relay_server.clone();
             rr.set_id(Config::get_id());
         }
+        crate::udp_candidates::attach_candidates(&mut rr.special_fields, &local_udp_candidates);
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
         crate::create_relay_connection(
@@ -855,6 +858,7 @@ impl RendezvousMediator {
             true,
             socket_addr_v6,
             String::new(),
+            Vec::new(),
             meta,
         )
         .await
@@ -1141,12 +1145,15 @@ impl RendezvousMediator {
         // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
         // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
         // or it could be the last and leave the punch the peer counts on with none.
+        let peer_udp_candidates = crate::udp_candidates::extract_candidates(&ph.special_fields);
         let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
             || Config::get_nat_type() == NatType::SYMMETRIC as i32
             || relay
-            || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
-        let punch_udp = !relay_v4 && ph.udp_port > 0;
-        let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
+            || (config::is_disable_tcp_listen()
+                && ph.udp_port <= 0
+                && peer_udp_candidates.is_empty());
+        let punch_udp = !relay_v4 && (ph.udp_port > 0 || !peer_udp_candidates.is_empty());
+        let punch_tcp = !relay_v4 && !punch_udp && ph.webrtc_sdp_offer.is_empty();
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
         let slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
@@ -1169,6 +1176,18 @@ impl RendezvousMediator {
         // connection this branch has already called relay-only. Do not gate the answerer on
         // nat_type to make the two agree.
         if relay_v4 {
+            let local_udp_candidates = if !relay {
+                self.start_relay_parallel_udp(
+                    peer_addr,
+                    ph.udp_port,
+                    &peer_udp_candidates,
+                    server.clone(),
+                    meta.clone(),
+                )
+                .await
+            } else {
+                Vec::new()
+            };
             let uuid = Uuid::new_v4().to_string();
             return self
                 .create_relay(
@@ -1180,6 +1199,7 @@ impl RendezvousMediator {
                     true,
                     socket_addr_v6.clone(),
                     webrtc_sdp_answer.clone(),
+                    local_udp_candidates,
                     meta,
                 )
                 .await;
@@ -1196,9 +1216,15 @@ impl RendezvousMediator {
             webrtc_sdp_answer,
             ..Default::default()
         };
-        if ph.udp_port > 0 {
-            peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp)
+        if punch_udp {
+            let primary = (ph.udp_port > 0).then(|| {
+                let mut target = peer_addr;
+                target.set_port(ph.udp_port as u16);
+                target
+            });
+            let targets =
+                crate::udp_candidates::build_punch_targets(primary, &peer_udp_candidates, false);
+            self.punch_udp_hole(peer_addr, targets, server, msg_punch, meta, slot_udp)
                 .await?;
             return Ok(());
         }
@@ -1249,17 +1275,61 @@ impl RendezvousMediator {
         Ok(())
     }
 
+    async fn start_relay_parallel_udp(
+        &self,
+        peer_addr: SocketAddr,
+        udp_port: i32,
+        peer_candidates: &[SocketAddr],
+        server: ServerPtr,
+        meta: ConnectionMeta,
+    ) -> Vec<SocketAddr> {
+        let Some(slot) = UDP_PUNCHES.take() else {
+            return Vec::new();
+        };
+        let Ok((socket, _)) = new_direct_udp_for(&self.host).await else {
+            return Vec::new();
+        };
+        let local_port = match socket.local_addr() {
+            Ok(a) => a.port(),
+            Err(_) => return Vec::new(),
+        };
+        let local_candidates = crate::udp_candidates::gather_host_candidates(local_port);
+        if local_candidates.is_empty() {
+            return Vec::new();
+        }
+        let primary = (udp_port > 0).then(|| {
+            let mut target = peer_addr;
+            target.set_port(udp_port as u16);
+            target
+        });
+        let targets = crate::udp_candidates::build_punch_targets(primary, peer_candidates, true);
+        tokio::spawn(async move {
+            allow_err!(
+                udp_nat_listen_multi(socket, targets, peer_addr, server, meta, slot).await
+            );
+        });
+        local_candidates
+    }
+
     async fn punch_udp_hole(
         &self,
         peer_addr: SocketAddr,
+        targets: Vec<SocketAddr>,
         server: ServerPtr,
-        msg_punch: PunchHoleSent,
+        mut msg_punch: PunchHoleSent,
         meta: ConnectionMeta,
         slot: Option<PunchSlot>,
     ) -> ResultType<()> {
+        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        if let Ok(local_addr) = socket.local_addr() {
+            let local_candidates = crate::udp_candidates::gather_host_candidates(local_addr.port());
+            crate::udp_candidates::attach_candidates(
+                &mut msg_punch.special_fields,
+                &local_candidates,
+            );
+        }
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
-        let (socket, addr) = new_direct_udp_for(&self.host).await?;
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
         // The reply is out, and with it the answer and the v6 address: declined is the listen
@@ -1283,15 +1353,7 @@ impl RendezvousMediator {
                 socket.send_to(&data, addr).await.ok();
             }
         });
-        udp_nat_listen(
-            socket_cloned.clone(),
-            peer_addr,
-            peer_addr,
-            server,
-            meta,
-            slot,
-        )
-        .await?;
+        udp_nat_listen_multi(socket_cloned, targets, peer_addr, server, meta, slot).await?;
         Ok(())
     }
 
@@ -1595,26 +1657,44 @@ async fn udp_nat_listen(
     peer_addr: SocketAddr,
     peer_addr_v4: SocketAddr,
     server: ServerPtr,
+    meta: ConnectionMeta,
+    slot: PunchSlot,
+) -> ResultType<()> {
+    udp_nat_listen_multi(socket, vec![peer_addr], peer_addr_v4, server, meta, slot).await
+}
+
+async fn udp_nat_listen_multi(
+    socket: Arc<tokio::net::UdpSocket>,
+    targets: Vec<SocketAddr>,
+    peer_addr_v4: SocketAddr,
+    server: ServerPtr,
     mut meta: ConnectionMeta,
     slot: PunchSlot,
 ) -> ResultType<()> {
     let tm = Instant::now();
     let socket_cloned = socket.clone();
     let func = async {
-        let punched = crate::punch_udp_negotiate(socket.clone(), peer_addr, true).await?;
+        let punched = crate::udp_candidates::punch_udp_multi(
+            socket.clone(),
+            &targets,
+            true,
+            Duration::from_secs(3),
+        )
+        .await?;
+        let winner = punched.peer_addr;
         if punched.use_quic {
             let (stream, media) = crate::quic_direct::accept_from_punched_udp(
                 socket,
-                peer_addr,
+                winner,
                 punched.first_packet,
                 Duration::from_millis(CONNECT_TIMEOUT as _),
             )
             .await?;
             drop(slot);
             meta.quic = Some(media);
-            crate::server::create_tcp_connection(server, stream, peer_addr_v4, true, meta).await?;
+            crate::server::create_tcp_connection(server, stream, winner, true, meta).await?;
         } else {
-            socket.connect(peer_addr).await?;
+            socket.connect(winner).await?;
             let stream = crate::kcp_stream::KcpStream::accept(
                 socket,
                 Duration::from_millis(CONNECT_TIMEOUT as _),
@@ -1625,14 +1705,13 @@ async fn udp_nat_listen(
             // layer's own limits apply to it, so the place goes back for the next punch.
             drop(slot);
             meta.is_kcp = true;
-            crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta)
-                .await?;
+            crate::server::create_tcp_connection(server, stream.1, winner, true, meta).await?;
         }
         Ok(())
     };
     func.await.map_err(|e: anyhow::Error| {
         anyhow::anyhow!(
-            "Stop listening on {:?} for remote {peer_addr} with KCP, {:?} elapsed: {e}",
+            "Stop listening on {:?} for remote {peer_addr_v4}, {:?} elapsed: {e}",
             socket_cloned.local_addr(),
             tm.elapsed()
         )
@@ -1926,6 +2005,7 @@ mod tests {
         mediator
             .punch_udp_hole(
                 host,
+                vec![host],
                 crate::server::new_for_test(),
                 msg_punch,
                 connection_meta(None, None),

@@ -913,6 +913,12 @@ impl Client {
             .unwrap_or((None, None));
         let mut ipv6_target: Option<(Arc<UdpSocket>, SocketAddr)> = None;
         let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
+        let local_udp_candidates = udp
+            .0
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| crate::udp_candidates::gather_host_candidates(a.port()))
+            .unwrap_or_default();
         let webrtc_sdp_offer = webrtc_offerer
             .as_ref()
             .and_then(|g| g.stream())
@@ -924,7 +930,7 @@ impl Client {
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
         // it is what a round with nothing to punch with can still end as.
         let mut transports = Vec::new();
-        if udp_nat_port > 0 {
+        if udp_nat_port > 0 || !local_udp_candidates.is_empty() {
             transports.push("UDP");
         }
         if allow_tcp_punch {
@@ -941,7 +947,7 @@ impl Client {
         } else {
             transports.join("+")
         };
-        msg_out.set_punch_hole_request(PunchHoleRequest {
+        let mut punch_req = PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
             nat_type: nat_type.into(),
@@ -957,7 +963,13 @@ impl Client {
             // type despite force_relay instead of requiring TURN.
             webrtc_sdp_offer,
             ..Default::default()
-        });
+        };
+        crate::udp_candidates::attach_candidates(
+            &mut punch_req.special_fields,
+            &local_udp_candidates,
+        );
+        msg_out.set_punch_hole_request(punch_req);
+        let mut udp_targets: Vec<SocketAddr> = Vec::new();
         let webrtc_session_key = webrtc_offerer
             .as_ref()
             .and_then(|guard| guard.stream())
@@ -1016,8 +1028,19 @@ impl Client {
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
+                            let peer_udp_candidates =
+                                crate::udp_candidates::extract_candidates(&ph.special_fields);
                             let s = udp.0.take();
-                            if udp_nat_port > 0 && ph.is_udp && s.is_some() {
+                            if s.is_some()
+                                && ((udp_nat_port > 0 && ph.is_udp)
+                                    || !peer_udp_candidates.is_empty())
+                            {
+                                udp_targets = crate::udp_candidates::build_punch_targets(
+                                    (ph.is_udp && peer_addr.port() > 0).then_some(peer_addr),
+                                    &peer_udp_candidates,
+                                    peer_nat_type == NatType::SYMMETRIC
+                                        || nat_type == NatType::SYMMETRIC,
+                                );
                                 udp.0 = s;
                             }
                             let s = ipv6.0.take();
@@ -1041,6 +1064,30 @@ impl Client {
                         );
                         start = Instant::now();
                         let mut connect_futures = Vec::new();
+                        let rr_udp_candidates =
+                            crate::udp_candidates::extract_candidates(&rr.special_fields);
+                        let mut has_direct_udp = false;
+                        if !interface.is_force_relay()
+                            && !Config::is_proxy()
+                            && !rr_udp_candidates.is_empty()
+                        {
+                            if let Some(s) = udp.0.take() {
+                                has_direct_udp = true;
+                                connect_futures.push(
+                                    async move {
+                                        let (conn, kcp, quic, typ) = udp_nat_connect_multi(
+                                            s,
+                                            rr_udp_candidates,
+                                            "UDP",
+                                            CONNECT_TIMEOUT,
+                                        )
+                                        .await?;
+                                        Ok((conn, kcp, quic, typ, true))
+                                    }
+                                    .boxed(),
+                                );
+                            }
+                        }
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
@@ -1118,6 +1165,12 @@ impl Client {
                         );
                         connect_futures.push(
                             async move {
+                                if has_direct_udp {
+                                    tokio::time::sleep(
+                                        crate::udp_candidates::DIRECT_UDP_RELAY_HEADSTART,
+                                    )
+                                    .await;
+                                }
                                 let conn = fut.await?;
                                 Ok((
                                     conn,
@@ -1380,6 +1433,7 @@ impl Client {
                 conn_type,
                 interface,
                 udp.0,
+                udp_targets,
                 ipv6_target,
                 webrtc_for_connect,
                 webrtc_bridge_stop,
@@ -1409,6 +1463,7 @@ impl Client {
         conn_type: ConnType,
         interface: impl Interface,
         udp_socket_nat: Option<Arc<UdpSocket>>,
+        udp_targets: Vec<SocketAddr>,
         udp_socket_v6: Option<(Arc<UdpSocket>, SocketAddr)>,
         webrtc_offerer: Option<WebRTCStream>,
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
@@ -1490,10 +1545,16 @@ impl Client {
             );
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
+            let targets = if udp_targets.is_empty() {
+                vec![peer]
+            } else {
+                udp_targets
+            };
             direct_futures.push(
                 async move {
                     let (conn, kcp, quic, typ) =
-                        udp_nat_connect(udp_socket_nat, peer, "UDP", connect_timeout).await?;
+                        udp_nat_connect_multi(udp_socket_nat, targets, "UDP", connect_timeout)
+                            .await?;
                     Ok((conn, kcp, quic, typ, true))
                 }
                 .boxed(),
@@ -5829,16 +5890,36 @@ async fn udp_nat_connect(
     Option<Arc<crate::quic_relay::QuicRelayTransport>>,
     &'static str,
 )> {
-    let punched = crate::punch_udp_negotiate(socket.clone(), peer_addr, false)
-        .await
-        .map_err(|err| {
-            log::debug!("{err}");
-            anyhow!(err)
-        })?;
+    udp_nat_connect_multi(socket, vec![peer_addr], typ, ms_timeout).await
+}
+
+#[inline]
+async fn udp_nat_connect_multi(
+    socket: Arc<UdpSocket>,
+    targets: Vec<SocketAddr>,
+    typ: &'static str,
+    ms_timeout: u64,
+) -> ResultType<(
+    Stream,
+    Option<KcpStream>,
+    Option<Arc<crate::quic_relay::QuicRelayTransport>>,
+    &'static str,
+)> {
+    let punched = crate::udp_candidates::punch_udp_multi(
+        socket.clone(),
+        &targets,
+        false,
+        Duration::from_secs(3),
+    )
+    .await
+    .map_err(|err| {
+        log::debug!("{err}");
+        anyhow!(err)
+    })?;
     if punched.use_quic {
         let (stream, transport) = crate::quic_direct::connect_from_punched_udp(
             socket,
-            peer_addr,
+            punched.peer_addr,
             Duration::from_millis(ms_timeout),
         )
         .await
@@ -5848,7 +5929,7 @@ async fn udp_nat_connect(
         })?;
         return Ok((stream, None, Some(transport), "QUIC"));
     }
-    socket.connect(peer_addr).await?;
+    socket.connect(punched.peer_addr).await?;
     let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
         .await
         .map_err(|err| {
