@@ -26,7 +26,9 @@ use quinn::SendDatagramError;
 
 use crate::{
     quic_relay::QuicRelayTransport,
-    relay_datagram::{self, Complete, Frame, Reassembler, CAP_INPUT_DATAGRAM, MIN_USABLE_MTU},
+    relay_datagram::{
+        self, Complete, Frame, Reassembler, CAP_ADAPTIVE_FEC, CAP_INPUT_DATAGRAM, MIN_USABLE_MTU,
+    },
 };
 
 /// Wait between probes. Short enough to settle before the first frame, long enough not to
@@ -45,7 +47,13 @@ const LOSS_WINDOW: Duration = Duration::from_secs(1);
 /// How often to check whether a held out-of-order frame's missing predecessor timed out.
 const REORDER_POLL: Duration = Duration::from_millis(5);
 /// Capability bits advertised by this build in `KIND_PROBE` / `KIND_PROBE_ACK`.
-const LOCAL_CAPS: u8 = CAP_INPUT_DATAGRAM;
+const LOCAL_CAPS: u8 = CAP_INPUT_DATAGRAM | CAP_ADAPTIVE_FEC;
+/// Sub-frame datagram pacing thresholds for large burst frames (> ~33 KB).
+const PACE_THRESHOLD_SHARDS: usize = 24;
+const PACE_BATCH_SHARDS: usize = 16;
+const PACE_MIN_SLEEP: Duration = Duration::from_micros(250);
+const PACE_MAX_SLEEP: Duration = Duration::from_micros(1200);
+const PACE_MAX_FRAME_BUDGET: Duration = Duration::from_millis(6);
 /// Frames waiting for the message loop. A full queue drops the newest frame instead of
 /// growing, which is what a live stream wants: buffering only adds latency.
 const QUEUE_FRAMES: usize = 32;
@@ -108,6 +116,14 @@ fn unregister(key: SocketAddr) {
     }
 }
 
+/// One second's QUIC transport path sample for congestion and adaptive FEC control.
+#[derive(Clone, Copy, Debug)]
+pub struct PathSample {
+    pub loss: f32,
+    pub rtt_ms: u32,
+    pub cwnd_bytes: u64,
+}
+
 /// Shared state of one connection's media channel.
 pub struct MediaPath {
     transport: Arc<QuicRelayTransport>,
@@ -115,6 +131,10 @@ pub struct MediaPath {
     mtu: AtomicUsize,
     /// Optional capability bitmask reported by the peer in its probe/ack.
     peer_caps: AtomicU8,
+    /// Recent path loss in permille (0..=1000) for adaptive FEC selection.
+    recent_loss_permille: AtomicUsize,
+    /// Consecutive clean 1-second windows (<=0.2% loss) for adaptive FEC relaxation.
+    clean_windows: AtomicUsize,
     /// Last frame id handed out; 0 means none yet.
     next_frame: AtomicU64,
     /// Frames handed to the datagram path since the last report.
@@ -161,6 +181,11 @@ impl MediaPath {
         self.mtu().is_some() && (self.peer_caps() & CAP_INPUT_DATAGRAM != 0)
     }
 
+    /// Whether the peer supports adaptive Cauchy MDS FEC parity tags.
+    pub fn supports_adaptive_fec(&self) -> bool {
+        self.mtu().is_some() && (self.peer_caps() & CAP_ADAPTIVE_FEC != 0)
+    }
+
     /// Take post-FEC unrecovered frame count accumulated on receive since the last read.
     pub fn take_unrecovered_frames(&self) -> u64 {
         self.unrecovered_frames.swap(0, Ordering::Relaxed)
@@ -171,7 +196,7 @@ impl MediaPath {
     /// Returns an error once the path has failed; the caller then writes the frame to the
     /// reliable stream instead. The path is not retried within the session, because a
     /// failure here means the datagram route broke, not that this one frame was unlucky.
-    pub fn send_frame(&self, payload: &[u8]) -> ResultType<()> {
+    pub async fn send_frame(&self, payload: &[u8]) -> ResultType<()> {
         let mtu = self
             .mtu()
             .ok_or_else(|| anyhow!("media datagrams not negotiated"))?;
@@ -183,7 +208,21 @@ impl MediaPath {
                 payload.len()
             );
         }
-        for shard in relay_datagram::shard_payload(frame_id, payload, mtu) {
+        let parity = select_adaptive_parity(
+            self.supports_adaptive_fec(),
+            self.recent_loss_permille.load(Ordering::Relaxed),
+            self.clean_windows.load(Ordering::Relaxed),
+            payload.len(),
+        );
+        let shards = relay_datagram::shard_payload_with_parity(frame_id, payload, mtu, parity);
+        let pause = if shards.len() > PACE_THRESHOLD_SHARDS {
+            let (_, _, rtt, cwnd) = self.transport.path_state();
+            compute_pace_pause(shards.len(), mtu, rtt, cwnd)
+        } else {
+            None
+        };
+        let total_shards = shards.len();
+        for (idx, shard) in shards.into_iter().enumerate() {
             if let Err(err) = self.transport.send_datagram(Bytes::from(shard)) {
                 // A shard larger than the path allows means the MTU dropped under us, not
                 // that the datagram route is gone: shrink with it instead of leaving media
@@ -212,6 +251,11 @@ impl MediaPath {
                 return Err(err.into());
             }
             self.datagrams.fetch_add(1, Ordering::Relaxed);
+            if let Some(d) = pause {
+                if (idx + 1) % PACE_BATCH_SHARDS == 0 && idx + 1 < total_shards {
+                    tokio::time::sleep(d).await;
+                }
+            }
         }
         Ok(())
     }
@@ -229,12 +273,12 @@ impl MediaPath {
             .is_ok()
     }
 
-    /// Share of packets the path lost since the previous sample, at most once a second.
+    /// Sample packet loss, RTT and congestion window over the previous window, at most once a second.
     ///
     /// `None` until a window has passed, so a caller never acts on a rate taken over a
     /// handful of packets.
-    pub fn take_loss_sample(&self) -> Option<f32> {
-        let (sent, lost, _, _) = self.transport.path_state();
+    pub fn take_path_sample(&self) -> Option<PathSample> {
+        let (sent, lost, rtt, cwnd) = self.transport.path_state();
         let mut window = self.loss.lock().unwrap();
         let Some((since, sent_at, lost_at)) = *window else {
             *window = Some((Instant::now(), sent, lost));
@@ -248,7 +292,26 @@ impl MediaPath {
         if sent == 0 {
             return None;
         }
-        Some(lost.saturating_sub(lost_at) as f32 / sent as f32)
+        let loss = lost.saturating_sub(lost_at) as f32 / sent as f32;
+        let pm = ((loss * 1000.0).round() as usize).min(1000);
+        self.recent_loss_permille.store(pm, Ordering::Relaxed);
+        if pm <= 2 {
+            let prev = self.clean_windows.load(Ordering::Relaxed);
+            self.clean_windows
+                .store(prev.saturating_add(1).min(60), Ordering::Relaxed);
+        } else {
+            self.clean_windows.store(0, Ordering::Relaxed);
+        }
+        Some(PathSample {
+            loss,
+            rtt_ms: rtt.as_millis().min(u32::MAX as u128) as u32,
+            cwnd_bytes: cwnd,
+        })
+    }
+
+    /// Share of packets the path lost since the previous sample, at most once a second.
+    pub fn take_loss_sample(&self) -> Option<f32> {
+        self.take_path_sample().map(|s| s.loss)
     }
 
     fn set_mtu(&self, mtu: usize) {
@@ -284,6 +347,8 @@ pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPa
         transport,
         mtu: AtomicUsize::new(0),
         peer_caps: AtomicU8::new(0),
+        recent_loss_permille: AtomicUsize::new(0),
+        clean_windows: AtomicUsize::new(0),
         next_frame: AtomicU64::new(0),
         frames: AtomicU64::new(0),
         datagrams: AtomicU64::new(0),
@@ -482,13 +547,77 @@ async fn run(path: Arc<MediaPath>) {
     }
 }
 
+pub(crate) fn select_adaptive_parity(
+    supported: bool,
+    loss_permille: usize,
+    clean_windows: usize,
+    payload_len: usize,
+) -> Option<u8> {
+    if !supported {
+        return None;
+    }
+    if loss_permille >= 40 {
+        Some(4)
+    } else if loss_permille >= 15 {
+        Some(3)
+    } else if loss_permille == 0 && clean_windows >= 5 && payload_len <= 32 * 1024 {
+        Some(1)
+    } else {
+        Some(2)
+    }
+}
+
+pub(crate) fn compute_pace_pause(
+    total_shards: usize,
+    mtu: usize,
+    rtt: Duration,
+    cwnd: u64,
+) -> Option<Duration> {
+    if total_shards <= PACE_THRESHOLD_SHARDS {
+        return None;
+    }
+    let batch_bytes = PACE_BATCH_SHARDS.saturating_mul(mtu);
+    let raw = if cwnd > 0 && !rtt.is_zero() {
+        rtt.mul_f64((batch_bytes as f64 / cwnd as f64).min(1.0))
+    } else {
+        PACE_MIN_SLEEP
+    };
+    let pauses = ((total_shards - 1) / PACE_BATCH_SHARDS).max(1) as u32;
+    let budget_cap = PACE_MAX_FRAME_BUDGET / pauses;
+    Some(raw.clamp(PACE_MIN_SLEEP, PACE_MAX_SLEEP).min(budget_cap))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::MIN_USABLE_MTU;
+    use super::{compute_pace_pause, select_adaptive_parity, Duration, MIN_USABLE_MTU};
 
     #[test]
     fn usable_mtu_floor_leaves_room_for_a_group() {
         // At the floor, 16 data shards still carry a meaningful payload each.
         assert!(crate::relay_datagram::shard_capacity(MIN_USABLE_MTU) > 800);
+    }
+
+    #[test]
+    fn adaptive_parity_scales_with_loss_and_stays_legacy_when_unsupported() {
+        assert_eq!(select_adaptive_parity(false, 50, 0, 8_000), None);
+        assert_eq!(select_adaptive_parity(true, 0, 5, 12_000), Some(1));
+        assert_eq!(select_adaptive_parity(true, 0, 5, 64_000), Some(2));
+        assert_eq!(select_adaptive_parity(true, 0, 2, 12_000), Some(2));
+        assert_eq!(select_adaptive_parity(true, 20, 0, 12_000), Some(3));
+        assert_eq!(select_adaptive_parity(true, 45, 0, 12_000), Some(4));
+    }
+
+    #[test]
+    fn sub_frame_pacing_skips_small_frames_and_bounds_large_bursts() {
+        assert_eq!(
+            compute_pace_pause(16, 1414, Duration::from_millis(10), 100_000),
+            None
+        );
+        let pause = compute_pace_pause(96, 1414, Duration::from_millis(20), 200_000).unwrap();
+        assert!(pause >= Duration::from_micros(250));
+        assert!(pause <= Duration::from_micros(1200));
+        // Very large burst stays inside the 6 ms total frame budget.
+        let huge = compute_pace_pause(320, 1414, Duration::from_millis(50), 64_000).unwrap();
+        assert!(huge * 19 <= Duration::from_millis(6));
     }
 }

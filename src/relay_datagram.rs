@@ -30,8 +30,10 @@ const KIND_MESSAGE: u8 = 5;
 /// Most data shards one group may carry. 16 keeps the header overhead near 3% at
 /// 1200-byte datagrams while staying inside the two-parity budget below.
 const SHARD_COUNT: u8 = 16;
-/// Parity shards per group. Two recovers any two lost shards of the group.
+/// Parity shards per group in legacy mode. Two recovers any two lost shards of the group.
 const PARITY_COUNT: u8 = 2;
+/// Maximum parity shards supported in adaptive Cauchy MDS FEC mode.
+pub const MAX_PARITY_COUNT: u8 = 4;
 
 /// Frames kept behind the last frame that completed. Anything further back can no longer
 /// arrive in time for the live stream, and keeping it would grow the maps without bound.
@@ -45,6 +47,8 @@ pub const MIN_USABLE_MTU: usize = 900;
 
 /// Peer's server loop drains `KIND_MESSAGE` datagrams (mouse moves, heartbeats, loss feedback).
 pub const CAP_INPUT_DATAGRAM: u8 = 1 << 0;
+/// Peer supports per-frame adaptive FEC parity (1..=4) encoded in bits 5..=7 of header byte 15.
+pub const CAP_ADAPTIVE_FEC: u8 = 1 << 1;
 
 /// Bounded hold time for an out-of-order completed frame while an earlier frame's shards are still
 /// arriving. Prevents a fast small delta frame from immediately abandoning an in-flight larger one.
@@ -76,10 +80,14 @@ pub struct Shard<'a> {
     pub frame_id: u64,
     /// Which chunk of the frame this shard belongs to.
     pub group_seq: u32,
-    /// `0..count` are data shards, `count..count + PARITY_COUNT` are parity shards.
+    /// `0..count` are data shards, `count..count + parity_count` are parity shards.
     pub index: u8,
     /// Data shards in this group; the parity shards follow it.
     pub count: u8,
+    /// Parity shards in this group (`2` for legacy tag 0, `1..=4` for adaptive Cauchy tags).
+    pub parity_count: u8,
+    /// Whether parity shards use the adaptive Cauchy MDS matrix (`tag != 0`).
+    pub adaptive_fec: bool,
     /// Length of the whole frame, before chunking and padding.
     pub total_len: u32,
     /// Length of this chunk, before padding.
@@ -155,13 +163,20 @@ pub fn parse(buf: &[u8]) -> Option<Frame<'_>> {
             let frame_id = u64::from_be_bytes(rest.get(0..8)?.try_into().ok()?);
             let group_seq = u32::from_be_bytes(rest.get(8..12)?.try_into().ok()?);
             let index = *rest.get(12)?;
-            let count = *rest.get(13)?;
+            let raw_count = *rest.get(13)?;
+            let tag = (raw_count >> 5) & 0x07;
+            let count = raw_count & 0x1F;
+            let (parity_count, adaptive_fec) = match tag {
+                0 => (PARITY_COUNT, false),
+                1..=4 => (tag, true),
+                _ => return None,
+            };
             let total_len = u32::from_be_bytes(rest.get(14..18)?.try_into().ok()?);
             let chunk_len = u16::from_be_bytes(rest.get(18..20)?.try_into().ok()?);
             let chunks = u16::from_be_bytes(rest.get(20..22)?.try_into().ok()?);
             let len = u16::from_be_bytes(rest.get(22..24)?.try_into().ok()?) as usize;
             let payload = rest.get(24..24 + len)?;
-            let total = count as usize + PARITY_COUNT as usize;
+            let total = count as usize + parity_count as usize;
             if !(1..=SHARD_COUNT).contains(&count)
                 || index as usize >= total
                 || group_seq >= chunks as u32
@@ -183,6 +198,8 @@ pub fn parse(buf: &[u8]) -> Option<Frame<'_>> {
                 group_seq,
                 index,
                 count,
+                parity_count,
+                adaptive_fec,
                 total_len,
                 chunk_len,
                 chunks,
@@ -209,9 +226,24 @@ fn group_capacity(mtu: usize) -> usize {
 /// A shard is zero-padded to its group, so callers must not depend on datagram length to
 /// recover the payload; `chunk_len` and `total_len` carry the real sizes.
 pub fn shard_payload(frame_id: u64, payload: &[u8], mtu: usize) -> Vec<Vec<u8>> {
+    shard_payload_with_parity(frame_id, payload, mtu, None)
+}
+
+/// Split `payload` into datagram-sized shards. When `adaptive_parity` is `None`, encodes
+/// legacy `16+2` Vandermonde (`tag=0`) for full compatibility with older `VERSION=2` peers.
+/// When `Some(p)` (`1..=4`), encodes Cauchy MDS parity with tag `p` in bits 5..=7 of byte 15.
+pub fn shard_payload_with_parity(
+    frame_id: u64,
+    payload: &[u8],
+    mtu: usize,
+    adaptive_parity: Option<u8>,
+) -> Vec<Vec<u8>> {
     let capacity = group_capacity(mtu);
     let chunks = payload.len().div_ceil(capacity).max(1);
-    let mut out = Vec::with_capacity(chunks * (SHARD_COUNT as usize + PARITY_COUNT as usize));
+    let parity_per_group = adaptive_parity
+        .map(|p| p.clamp(1, MAX_PARITY_COUNT) as usize)
+        .unwrap_or(PARITY_COUNT as usize);
+    let mut out = Vec::with_capacity(chunks * (SHARD_COUNT as usize + parity_per_group));
     for (seq, chunk) in payload.chunks(capacity).enumerate() {
         out.extend(shard_chunk(
             frame_id,
@@ -220,10 +252,11 @@ pub fn shard_payload(frame_id: u64, payload: &[u8], mtu: usize) -> Vec<Vec<u8>> 
             payload.len() as u32,
             chunks as u16,
             mtu,
+            adaptive_parity,
         ));
     }
     if payload.is_empty() {
-        out.extend(shard_chunk(frame_id, 0, &[], 0, 1, mtu));
+        out.extend(shard_chunk(frame_id, 0, &[], 0, 1, mtu, adaptive_parity));
     }
     out
 }
@@ -235,6 +268,7 @@ fn shard_chunk(
     total_len: u32,
     chunks: u16,
     mtu: usize,
+    adaptive_parity: Option<u8>,
 ) -> Vec<Vec<u8>> {
     let capacity = shard_capacity(mtu).max(1);
     // Only the shards this chunk's bytes reach are sent; a short last chunk would
@@ -243,6 +277,13 @@ fn shard_chunk(
         .len()
         .div_ceil(capacity)
         .clamp(1, SHARD_COUNT as usize);
+    let (parity_count, adaptive_fec, wire_count) = match adaptive_parity {
+        Some(p) => {
+            let p_cnt = p.clamp(1, MAX_PARITY_COUNT);
+            (p_cnt as usize, true, (p_cnt << 5) | (count as u8))
+        }
+        None => (PARITY_COUNT as usize, false, count as u8),
+    };
     // A frame that fits one group sizes its shards to the bytes it carries, so a small
     // frame costs short datagrams instead of full-size ones padded with zeroes. A frame
     // over several groups keeps full-size shards, which keeps its length bound a single
@@ -256,7 +297,7 @@ fn shard_chunk(
     let copy = chunk.len().min(data.len());
     data[..copy].copy_from_slice(&chunk[..copy]);
 
-    let mut out = Vec::with_capacity(count + PARITY_COUNT as usize);
+    let mut out = Vec::with_capacity(count + parity_count);
     for i in 0..count {
         let piece = &data[i * shard_len..(i + 1) * shard_len];
         out.push(data_frame(
@@ -266,14 +307,18 @@ fn shard_chunk(
             total_len,
             chunk.len() as u16,
             chunks,
-            count as u8,
+            wire_count,
             piece,
         ));
     }
-    for p in 0..PARITY_COUNT as usize {
+    for p in 0..parity_count {
         let mut parity = vec![0u8; shard_len];
         for i in 0..count {
-            let coef = gf::pat(count + p, i);
+            let coef = if adaptive_fec {
+                gf::cauchy(p, i)
+            } else {
+                gf::pat(count + p, i)
+            };
             let piece = &data[i * shard_len..(i + 1) * shard_len];
             for (dst, src) in parity.iter_mut().zip(piece) {
                 *dst ^= gf::mul(coef, *src);
@@ -286,7 +331,7 @@ fn shard_chunk(
             total_len,
             chunk.len() as u16,
             chunks,
-            count as u8,
+            wire_count,
             &parity,
         ));
     }
@@ -326,6 +371,10 @@ struct Group {
     shard_len: usize,
     /// Data shards in the group, taken from the first shard; a group is one geometry.
     count: u8,
+    /// Parity shards in the group, taken from the first shard.
+    parity_count: u8,
+    /// Whether parity rows use adaptive Cauchy MDS coefficients.
+    adaptive_fec: bool,
 }
 
 /// Rebuilds frames from shards: groups first, then the chunks of each frame.
@@ -425,8 +474,14 @@ impl Reassembler {
             shards: HashMap::new(),
             shard_len: len,
             count: shard.count,
+            parity_count: shard.parity_count,
+            adaptive_fec: shard.adaptive_fec,
         });
-        if group.shard_len != len || group.count != shard.count {
+        if group.shard_len != len
+            || group.count != shard.count
+            || group.parity_count != shard.parity_count
+            || group.adaptive_fec != shard.adaptive_fec
+        {
             // A different shard size or group width means the peer changed MTU mid-frame;
             // nothing in this group can be rebuilt consistently any more.
             self.abandon(shard.frame_id);
@@ -434,9 +489,10 @@ impl Reassembler {
         }
         group.shards.insert(shard.index, shard.payload.to_vec());
 
-        let total = shard.count as usize + PARITY_COUNT as usize;
+        let parity_count = shard.parity_count as usize;
+        let total = shard.count as usize + parity_count;
         let have = self.groups.get(&key).map(|g| g.shards.len()).unwrap_or(0);
-        if total.saturating_sub(have) > PARITY_COUNT as usize {
+        if total.saturating_sub(have) > parity_count {
             // Still missing more shards than the parity could rebuild; the rest of the
             // group may yet arrive, so keep it until a later frame retires this one.
             return None;
@@ -509,7 +565,15 @@ impl Reassembler {
         }
         let missing: Vec<usize> = (0..count).filter(|i| data[*i].is_none()).collect();
         if !missing.is_empty() {
-            let recovered = reconstruct(&group.shards, &data, &missing, shard_len, count)?;
+            let recovered = reconstruct(
+                &group.shards,
+                &data,
+                &missing,
+                shard_len,
+                count,
+                group.parity_count as usize,
+                group.adaptive_fec,
+            )?;
             for (k, idx) in missing.iter().enumerate() {
                 data[*idx] = Some(recovered[k].clone());
             }
@@ -593,22 +657,31 @@ fn reconstruct(
     missing: &[usize],
     shard_len: usize,
     count: usize,
+    parity_count: usize,
+    adaptive_fec: bool,
 ) -> Option<Vec<Vec<u8>>> {
     let m = missing.len();
     let mut matrix: Vec<Vec<u8>> = Vec::with_capacity(m);
     let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(m);
-    for p in 0..PARITY_COUNT as usize {
+    for p in 0..parity_count {
         let Some(parity) = shards.get(&((count + p) as u8)) else {
             continue;
         };
-        let row: Vec<u8> = missing.iter().map(|&j| gf::pat(count + p, j)).collect();
+        let coef = |j: usize| {
+            if adaptive_fec {
+                gf::cauchy(p, j)
+            } else {
+                gf::pat(count + p, j)
+            }
+        };
+        let row: Vec<u8> = missing.iter().map(|&j| coef(j)).collect();
         let mut acc = parity.clone();
         for (j, bytes) in data.iter().enumerate() {
             let Some(bytes) = bytes else { continue };
-            let coef = gf::pat(count + p, j);
-            if coef != 0 {
+            let c = coef(j);
+            if c != 0 {
                 for (dst, src) in acc.iter_mut().zip(bytes) {
-                    *dst ^= gf::mul(coef, *src);
+                    *dst ^= gf::mul(c, *src);
                 }
             }
         }
@@ -685,6 +758,13 @@ mod gf {
     /// the distinct point `row + 1`.
     pub fn pat(row: usize, col: usize) -> u8 {
         pow(row as u8 + 1, col)
+    }
+
+    /// Cauchy MDS coefficient `1 / ((parity_row | 0x20) ^ data_col)` in GF(2^8).
+    /// Disjoint row (`0x20..0x24`) and column (`0x00..0x0f`) sets guarantee every square
+    /// submatrix up to 16x4 is nonsingular.
+    pub fn cauchy(parity_row: usize, col: usize) -> u8 {
+        inv(((parity_row as u8) | 0x20) ^ (col as u8))
     }
 
     pub fn inv(a: u8) -> u8 {
@@ -957,5 +1037,64 @@ mod tests {
         assert_eq!(out[0].payload, payload);
         assert!(!r.has_pending_gap());
         assert_eq!(r.abandoned, 1);
+    }
+
+    #[test]
+    fn adaptive_fec_recovers_one_to_four_losses_and_preserves_legacy_wire_format() {
+        let cap = shard_capacity(MTU);
+
+        // Legacy mode (`None`) keeps byte 15 upper 3 bits == 0.
+        let legacy_payload = payload_of(cap * 6);
+        let legacy = shard_payload_with_parity(1, &legacy_payload, MTU, None);
+        assert_eq!(legacy.len(), 6 + 2);
+        assert_eq!(legacy[0][15] >> 5, 0);
+
+        // 1-parity clean-link mode recovers 1 dropped shard with half the parity overhead.
+        let p1_payload = payload_of(cap * 6);
+        let p1 = shard_payload_with_parity(2, &p1_payload, MTU, Some(1));
+        assert_eq!(p1.len(), 6 + 1);
+        let mut r = Reassembler::default();
+        let mut got = None;
+        for s in parsed(&p1).into_iter().filter(|s| s.index != 3) {
+            if let Some(c) = r.push(s) {
+                got = Some(c.payload);
+            }
+        }
+        assert_eq!(got.as_deref(), Some(p1_payload.as_slice()));
+
+        // 3-parity Cauchy MDS recovers count=14 with missing (0, 2, 9) where Vandermonde is singular.
+        let p3_payload = payload_of(cap * 14);
+        let p3 = shard_payload_with_parity(3, &p3_payload, MTU, Some(3));
+        assert_eq!(p3.len(), 14 + 3);
+        let mut got = None;
+        for s in parsed(&p3)
+            .into_iter()
+            .filter(|s| ![0, 2, 9].contains(&s.index))
+        {
+            if let Some(c) = r.push(s) {
+                got = Some(c.payload);
+            }
+        }
+        assert_eq!(got.as_deref(), Some(p3_payload.as_slice()));
+
+        // 4-parity Cauchy MDS recovers count=7 with missing (0, 1, 2, 4).
+        let p4_payload = payload_of(cap * 7);
+        let p4 = shard_payload_with_parity(4, &p4_payload, MTU, Some(4));
+        assert_eq!(p4.len(), 7 + 4);
+        let mut got = None;
+        for s in parsed(&p4)
+            .into_iter()
+            .filter(|s| ![0, 1, 2, 4].contains(&s.index))
+        {
+            if let Some(c) = r.push(s) {
+                got = Some(c.payload);
+            }
+        }
+        assert_eq!(got.as_deref(), Some(p4_payload.as_slice()));
+
+        // Probe capability bit negotiation.
+        let caps = CAP_INPUT_DATAGRAM | CAP_ADAPTIVE_FEC;
+        let probe = encode_probe_with_caps(1400, caps);
+        assert_eq!(parse_probe_caps(&probe), caps);
     }
 }

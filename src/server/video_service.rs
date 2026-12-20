@@ -709,6 +709,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         announce_privacy_mode_display(&sp, display_idx, &c)?;
     }
     VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
+    encoder.set_fps(VIDEO_QOS.lock().unwrap().fps());
     VIDEO_QOS
         .lock()
         .unwrap()
@@ -1600,6 +1601,7 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
+    encoder.set_fps(video_qos.fps());
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {

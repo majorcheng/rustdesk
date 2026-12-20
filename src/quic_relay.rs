@@ -401,14 +401,12 @@ impl tokio::io::AsyncWrite for QuicIo {
 const SNI: &str = "rustdesk-relay";
 
 #[cfg(unix)]
-fn set_udp_buffer_opt(
-    socket: &std::net::UdpSocket,
+fn set_udp_buffer_opt_fd(
+    fd: hbb_common::libc::c_int,
     optname: hbb_common::libc::c_int,
 ) -> Option<usize> {
     use hbb_common::libc::{c_int, c_void, getsockopt, setsockopt, socklen_t, SOL_SOCKET};
-    use std::os::unix::io::AsRawFd;
 
-    let fd = socket.as_raw_fd();
     for &target in &UDP_BUFFER_TARGETS {
         let val = target as c_int;
         let rc = unsafe {
@@ -439,9 +437,7 @@ fn set_udp_buffer_opt(
 }
 
 #[cfg(windows)]
-fn set_udp_buffer_opt(socket: &std::net::UdpSocket, optname: i32) -> Option<usize> {
-    use std::os::windows::io::AsRawSocket;
-
+fn set_udp_buffer_opt_raw(raw: usize, optname: i32) -> Option<usize> {
     const SOL_SOCKET: i32 = 0xffff;
     #[link(name = "ws2_32")]
     extern "system" {
@@ -450,7 +446,6 @@ fn set_udp_buffer_opt(socket: &std::net::UdpSocket, optname: i32) -> Option<usiz
             -> i32;
     }
 
-    let raw = socket.as_raw_socket() as usize;
     for &target in &UDP_BUFFER_TARGETS {
         let rc = unsafe {
             setsockopt(
@@ -481,19 +476,58 @@ fn set_udp_buffer_opt(socket: &std::net::UdpSocket, optname: i32) -> Option<usiz
 
 fn configure_udp_buffers(socket: &std::net::UdpSocket) -> (Option<usize>, Option<usize>) {
     #[cfg(unix)]
-    let (recv, send) = (
-        set_udp_buffer_opt(socket, hbb_common::libc::SO_RCVBUF),
-        set_udp_buffer_opt(socket, hbb_common::libc::SO_SNDBUF),
-    );
+    let (recv, send) = {
+        use std::os::unix::io::AsRawFd;
+        let fd = socket.as_raw_fd();
+        (
+            set_udp_buffer_opt_fd(fd, hbb_common::libc::SO_RCVBUF),
+            set_udp_buffer_opt_fd(fd, hbb_common::libc::SO_SNDBUF),
+        )
+    };
     #[cfg(windows)]
-    let (recv, send) = (
-        set_udp_buffer_opt(socket, 0x1002),
-        set_udp_buffer_opt(socket, 0x1001),
-    );
+    let (recv, send) = {
+        use std::os::windows::io::AsRawSocket;
+        let raw = socket.as_raw_socket() as usize;
+        (
+            set_udp_buffer_opt_raw(raw, 0x1002),
+            set_udp_buffer_opt_raw(raw, 0x1001),
+        )
+    };
     #[cfg(not(any(unix, windows)))]
     let (recv, send) = (None, None);
     log::debug!(
         "QUIC relay UDP socket buffers: rcvbuf={:?}, sndbuf={:?}",
+        recv,
+        send
+    );
+    (recv, send)
+}
+
+pub(crate) fn configure_tokio_udp_buffers(
+    socket: &tokio::net::UdpSocket,
+) -> (Option<usize>, Option<usize>) {
+    #[cfg(unix)]
+    let (recv, send) = {
+        use std::os::unix::io::AsRawFd;
+        let fd = socket.as_raw_fd();
+        (
+            set_udp_buffer_opt_fd(fd, hbb_common::libc::SO_RCVBUF),
+            set_udp_buffer_opt_fd(fd, hbb_common::libc::SO_SNDBUF),
+        )
+    };
+    #[cfg(windows)]
+    let (recv, send) = {
+        use std::os::windows::io::AsRawSocket;
+        let raw = socket.as_raw_socket() as usize;
+        (
+            set_udp_buffer_opt_raw(raw, 0x1002),
+            set_udp_buffer_opt_raw(raw, 0x1001),
+        )
+    };
+    #[cfg(not(any(unix, windows)))]
+    let (recv, send) = (None, None);
+    log::debug!(
+        "Direct UDP socket buffers: rcvbuf={:?}, sndbuf={:?}",
         recv,
         send
     );

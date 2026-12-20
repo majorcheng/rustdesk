@@ -24,6 +24,7 @@ enum HardwareBackend {
     Amf,
     Vaapi,
     VideoToolbox,
+    VtZeroCopy,
     MediaCodec,
     Other,
 }
@@ -46,6 +47,8 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
         // The capture loop already repeats ten frames to drain VideoToolbox latency.
         (CodecFormat::H264, VideoToolbox) => (90, 90, 50, 90),
         (CodecFormat::H265, VideoToolbox) => (90, 90, 50, 90), // Original: (230, 90, 50, 90)
+        // Native zero-copy VTCompressionSession (latency-free, low-latency RC) converges quickly.
+        (CodecFormat::H264, VtZeroCopy) | (CodecFormat::H265, VtZeroCopy) => (32, 24, 16, 12),
         (CodecFormat::H264, MediaCodec) => (50, 20, 20, 10),
         (CodecFormat::H265, MediaCodec) => (90, 20, 20, 20),
         (CodecFormat::H264, _) => (90, 60, 60, 30),
@@ -85,6 +88,7 @@ pub(super) struct StaticRefresh<'a> {
     repeat_output_limit: usize,
     repeat_no_outputs: usize,
     repeat_failures: usize,
+    converged_repeats: usize,
     source_ready: bool,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
@@ -123,7 +127,7 @@ impl<'a> StaticRefresh<'a> {
                 _ => HardwareBackend::Other,
             },
             #[cfg(target_os = "macos")]
-            EncoderCfg::VT(_) => HardwareBackend::VideoToolbox,
+            EncoderCfg::VT(_) => HardwareBackend::VtZeroCopy,
             _ => HardwareBackend::Other,
         };
         Self {
@@ -142,6 +146,7 @@ impl<'a> StaticRefresh<'a> {
             repeat_output_limit: 0,
             repeat_no_outputs: 0,
             repeat_failures: 0,
+            converged_repeats: 0,
             source_ready: false,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
@@ -154,6 +159,7 @@ impl<'a> StaticRefresh<'a> {
         self.repeat_output_counter = 0;
         self.repeat_output_limit = 0;
         self.repeat_no_outputs = 0;
+        self.converged_repeats = 0;
         self.source_ready = false;
         #[cfg(all(windows, feature = "vram"))]
         {
@@ -289,6 +295,18 @@ impl<'a> StaticRefresh<'a> {
             };
             self.repeat_output_counter += 1;
             self.repeat_failures = 0;
+            if self.hardware_backend == HardwareBackend::VtZeroCopy {
+                let bytes = encoded_frame_bytes(&vf);
+                let settle_bytes = (self.width.saturating_mul(self.height) / 2000).max(1024);
+                if bytes > 0 && bytes <= settle_bytes {
+                    self.converged_repeats += 1;
+                    if self.converged_repeats >= 3 {
+                        self.repeat_output_counter = self.repeat_output_limit;
+                    }
+                } else {
+                    self.converged_repeats = 0;
+                }
+            }
             vf.display = self.display_idx as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
@@ -302,6 +320,16 @@ impl<'a> StaticRefresh<'a> {
             // Static refinement must not count as motion for adaptive bitrate.
         }
         Ok(())
+    }
+}
+
+fn encoded_frame_bytes(vf: &base::message_proto::VideoFrame) -> usize {
+    use base::message_proto::video_frame::Union;
+    match &vf.union {
+        Some(Union::H264s(fs)) | Some(Union::H265s(fs)) => {
+            fs.frames.iter().map(|f| f.data.len()).sum()
+        }
+        _ => 0,
     }
 }
 
@@ -827,6 +855,118 @@ mod tests {
                 assert_output_budget(&mut refresh, &sp, quality, limit);
             }
         }
+    }
+
+    #[test]
+    fn vt_zero_copy_stops_early_after_three_converged_repeats() {
+        use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames};
+
+        struct SizedEncoder(usize);
+        impl EncoderApi for SizedEncoder {
+            fn new(_: EncoderCfg, _: bool) -> ResultType<Self> {
+                unreachable!()
+            }
+            fn encode_to_message(&mut self, _: EncodeInput, _: i64) -> ResultType<VideoFrame> {
+                let mut vf = VideoFrame::new();
+                vf.set_h265s(EncodedVideoFrames {
+                    frames: vec![EncodedVideoFrame {
+                        data: vec![0u8; self.0].into(),
+                        ..Default::default()
+                    }]
+                    .into(),
+                    ..Default::default()
+                });
+                Ok(vf)
+            }
+            fn yuvfmt(&self) -> EncodeYuvFormat {
+                unreachable!()
+            }
+            #[cfg(feature = "vram")]
+            fn input_texture(&self) -> bool {
+                false
+            }
+            fn set_quality(&mut self, _: f32) -> ResultType<()> {
+                unreachable!()
+            }
+            fn bitrate(&self) -> u32 {
+                0
+            }
+            fn support_changing_quality(&self) -> bool {
+                false
+            }
+            fn latency_free(&self) -> bool {
+                true
+            }
+            fn is_hardware(&self) -> bool {
+                true
+            }
+            fn disable(&self) {
+                unreachable!()
+            }
+        }
+
+        let sp = GenericService::new("vt-converge-test".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::unbounded_channel();
+        sp.on_subscribe(ConnInner::new(1, None, Some(tx)));
+
+        // Small converged frames (512 B <= 1036 B threshold for 1920x1080) stop after 3 repeats.
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::H265,
+            &sp,
+            &recorder,
+            0,
+            1920,
+            1080,
+        );
+        refresh.hardware_backend = HardwareBackend::VtZeroCopy;
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+        let mut small_enc = Encoder {
+            codec: Box::new(SizedEncoder(512)),
+        };
+        for _ in 0..20 {
+            refresh.elapsed_since_encode = Duration::from_secs(1);
+            refresh
+                .try_encode(
+                    &[1],
+                    Duration::from_millis(33),
+                    BR_BALANCED,
+                    Instant::now(),
+                    0,
+                    &mut small_enc,
+                    &mut VideoFrameController::new(0),
+                )
+                .unwrap();
+        }
+        assert_eq!(rx.len(), 3);
+
+        // Large refining frames (8192 B > threshold) run the full VtZeroCopy balanced budget (16).
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        sp.on_unsubscribe(1);
+        sp.on_subscribe(ConnInner::new(2, None, Some(tx2)));
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+        let mut large_enc = Encoder {
+            codec: Box::new(SizedEncoder(8192)),
+        };
+        for _ in 0..20 {
+            refresh.elapsed_since_encode = Duration::from_secs(1);
+            refresh
+                .try_encode(
+                    &[1],
+                    Duration::from_millis(33),
+                    BR_BALANCED,
+                    Instant::now(),
+                    0,
+                    &mut large_enc,
+                    &mut VideoFrameController::new(0),
+                )
+                .unwrap();
+        }
+        assert_eq!(rx2.len(), 16);
+        sp.on_unsubscribe(2);
     }
 }
 

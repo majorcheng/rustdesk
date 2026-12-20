@@ -304,7 +304,7 @@ async fn send_video_frame(
         // Send it where QUIC retransmits it, even though that costs a round trip.
         if media.mtu().is_some() && !is_key_frame(out) {
             if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(out) {
-                if media.send_frame(&bytes).is_ok() {
+                if media.send_frame(&bytes).await.is_ok() {
                     return Ok(());
                 }
             }
@@ -1310,8 +1310,18 @@ impl Connection<'_> {
                     // captured fresh instead of waiting in `tx_video` behind a slow send.
                     let res = send_video_frame(&conn.inner.quic, &mut conn.stream, &value, &mut video_seqs).await;
                     if res.is_ok() {
-                        if let Some(loss) = conn.inner.quic.as_ref().and_then(|media| media.take_loss_sample()) {
-                            video_service::VIDEO_QOS.lock().unwrap().user_media_loss(id, loss);
+                        if let Some(sample) = conn
+                            .inner
+                            .quic
+                            .as_ref()
+                            .and_then(|media| media.take_path_sample())
+                        {
+                            video_service::VIDEO_QOS.lock().unwrap().user_media_path(
+                                id,
+                                sample.loss,
+                                sample.rtt_ms,
+                                sample.cwnd_bytes,
+                            );
                         }
                     }
                     if !conn.video_ack_required {

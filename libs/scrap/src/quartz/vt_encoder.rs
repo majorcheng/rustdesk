@@ -85,6 +85,7 @@ pub struct VtEncoder {
     session: VTCompressionSessionRef,
     config: VtEncoderConfig,
     bitrate_kbps: u32,
+    expected_fps: u32,
     has_low_latency_rc: bool,
     force_key_frame: bool,
     last_surface: Option<RetainedSurface>,
@@ -209,6 +210,7 @@ impl EncoderApi for VtEncoder {
             session,
             config,
             bitrate_kbps,
+            expected_fps: 30,
             has_low_latency_rc,
             force_key_frame: false,
             last_surface: None,
@@ -263,7 +265,7 @@ impl EncoderApi for VtEncoder {
             .frame_dropped
             .store(false, Ordering::Relaxed);
         let pts = CMTime::from_millis(ms);
-        let duration = CMTime::from_millis(16);
+        let duration = CMTime::from_millis((1000 / self.expected_fps.max(1)) as i64);
         let mut info_flags: VTEncodeInfoFlags = 0;
         let st = unsafe {
             VTCompressionSessionEncodeFrame(
@@ -349,6 +351,20 @@ impl EncoderApi for VtEncoder {
         self.bitrate_kbps = bitrate;
         self.config.quality = ratio;
         Ok(())
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        let fps = fps.clamp(5, 120);
+        if fps != self.expected_fps {
+            self.expected_fps = fps;
+            unsafe {
+                let _ = set_cf_i32_prop(
+                    self.session,
+                    kVTCompressionPropertyKey_ExpectedFrameRate,
+                    fps as i32,
+                );
+            }
+        }
     }
 
     fn bitrate(&self) -> u32 {

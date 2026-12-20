@@ -135,6 +135,7 @@ impl KcpStream {
         mut output: mpsc::Receiver<KcpPacket>,
         mut stop_receiver: oneshot::Receiver<()>,
     ) {
+        crate::quic_relay::configure_tokio_udp_buffers(&udp_socket);
         let udp = udp_socket.clone();
         tokio::spawn(async move {
             let mut buf = vec![0; 1500];

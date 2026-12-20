@@ -67,6 +67,10 @@ const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if en
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const LOSS_HOLD_THRESHOLD: f32 = 0.01; // 1%-6% raw loss absorbed by 16+2 RS FEC holds ratio steady
 const LOSS_THRESHOLD: f32 = 0.06; // raw path loss above which bitrate is cut
+const QUIC_QUEUE_HOLD_MS: u32 = 60; // QUIC RTT inflation above base that holds ratio steady
+const QUIC_QUEUE_CUT_MS: u32 = 120; // confirmed QUIC RTT inflation that cuts bitrate before tail drop
+const QUIC_QUEUE_SEVERE_MS: u32 = 250; // severe QUIC bufferbloat queue depth
+const MIN_VALID_CWND_BYTES: u64 = 32 * 1024; // ignore tiny idle cwnd values
 const BROKEN_CEILING_FACTOR: f32 = 0.90; // hold recovered ratio at 90% of last broken ceiling
 const BROKEN_COOLDOWN_SECS: u64 = 10; // post-cut stabilization hold-off before climbing again
 const BROKEN_PROBE_SECS: u64 = 60; // clean window before probing past broken ceiling or lifting FPS
@@ -91,7 +95,12 @@ struct UserDelay {
     startup_good_samples: u8,           // u8::MAX permanently ends startup acceleration
     loss: f32,                          // share of packets the path lost, from the transport
     unrecovered_frames: u32,            // post-FEC unrecovered frames reported by receiver
+    quic_rtt_calculator: RttCalculator, // sliding min RTT on the QUIC datagram path
+    quic_queue_ms: u32,                 // latest QUIC RTT excess above base RTT
+    quic_bad_rtt_samples: u8,           // consecutive 1 s samples with QUIC bufferbloat
+    bbr_kbps: Option<u32>,              // BBR bottleneck estimate (cwnd * 8 / rtt_ms)
     last_congestion_at: Option<Instant>,
+    last_loss_at: Option<Instant>,
 }
 
 impl UserDelay {
@@ -224,12 +233,15 @@ impl UserDelay {
         }
     }
 
-    // Raw packet loss in [1%, 6%) with zero unrecovered frames is inside 16+2 RS FEC recovery range:
-    // keep the ratio steady instead of cutting unnecessarily or climbing into a cliff.
+    // Raw packet loss in [1%, 6%) with zero unrecovered frames is inside RS FEC recovery range,
+    // or early QUIC RTT queue growth in [60ms, 120ms): keep the ratio steady instead of climbing.
     fn in_fec_hold_band(&self) -> bool {
-        self.loss >= LOSS_HOLD_THRESHOLD
+        (self.loss >= LOSS_HOLD_THRESHOLD
             && self.loss < LOSS_THRESHOLD
-            && self.unrecovered_frames == 0
+            && self.unrecovered_frames == 0)
+            || (self.quic_queue_ms >= QUIC_QUEUE_HOLD_MS
+                && self.quic_queue_ms < QUIC_QUEUE_CUT_MS
+                && self.quic_bad_rtt_samples < 2)
     }
 
     // Bitrate is cut on confirmation only: two bad replies in a row, or a probe still
@@ -240,6 +252,7 @@ impl UserDelay {
             || self.stall_ticks >= 2
             || self.loss >= LOSS_THRESHOLD
             || self.unrecovered_frames > 0
+            || self.quic_bad_rtt_samples >= 2
     }
 
     // The bitrate step this viewer's own evidence calls for, None when it calls for
@@ -266,6 +279,13 @@ impl UserDelay {
                 0.7
             } else {
                 0.9
+            });
+        }
+        if self.quic_bad_rtt_samples >= 2 {
+            return Some(if self.quic_queue_ms >= QUIC_QUEUE_SEVERE_MS {
+                0.72
+            } else {
+                0.85
             });
         }
         Some(if excess < 200 {
@@ -648,11 +668,13 @@ impl VideoQoS {
         }
     }
 
-    /// Packet loss reported by the transport that carries this viewer's stream.
+    /// Packet loss, RTT and BBR congestion window reported by the QUIC media path.
     ///
-    /// `TestDelay` shares the video stream and measures the queue in front of it, which
-    /// says nothing once frames travel as datagrams; loss is then the congestion signal.
-    pub fn user_media_loss(&mut self, id: i32, loss: f32) {
+    /// `TestDelay` shares the reliable control stream and no longer queues behind video frames
+    /// once frames travel as datagrams; QUIC RTT inflation and BBR cwnd detect bufferbloat
+    /// before router tail-drop reaches the loss cliff.
+    pub fn user_media_path(&mut self, id: i32, loss: f32, rtt_ms: u32, cwnd_bytes: u64) {
+        let now = self.now();
         let Some(user) = self.users.get_mut(&id) else {
             return;
         };
@@ -663,6 +685,38 @@ impl VideoQoS {
             log::info!("Path loss back to {:.1}% on connection {id}", loss * 100.0);
         }
         user.delay.loss = loss;
+        if loss >= LOSS_THRESHOLD {
+            user.delay.last_loss_at = Some(now);
+            user.delay.last_congestion_at = Some(now);
+        }
+        if rtt_ms > 0 {
+            user.delay.quic_rtt_calculator.update(rtt_ms);
+            let base = user.delay.quic_rtt_calculator.get_rtt().unwrap_or(rtt_ms);
+            let excess = rtt_ms.saturating_sub(base);
+            user.delay.quic_queue_ms = excess;
+            if excess >= QUIC_QUEUE_CUT_MS {
+                user.delay.quic_bad_rtt_samples = (user.delay.quic_bad_rtt_samples + 1).min(3);
+            } else {
+                user.delay.quic_bad_rtt_samples = 0;
+            }
+            if cwnd_bytes >= MIN_VALID_CWND_BYTES {
+                user.delay.bbr_kbps =
+                    Some(((cwnd_bytes * 8) / (rtt_ms.max(1) as u64)).min(u32::MAX as u64) as u32);
+            }
+        }
+        let should_cut = user.delay.quic_bad_rtt_samples >= 2;
+        if should_cut {
+            user.delay.last_congestion_at = Some(now);
+            if self.in_vbr_state()
+                && self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64
+            {
+                self.adjust_ratio(false);
+            }
+        }
+    }
+
+    pub fn user_media_loss(&mut self, id: i32, loss: f32) {
+        self.user_media_path(id, loss, 0, 0);
     }
 
     pub fn user_frame_loss(&mut self, id: i32, lost_frames: u32) {
@@ -675,6 +729,7 @@ impl VideoQoS {
         };
         user.delay.unrecovered_frames = user.delay.unrecovered_frames.saturating_add(lost_frames);
         user.delay.last_congestion_at = Some(now);
+        user.delay.last_loss_at = Some(now);
         if self.in_vbr_state()
             && self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64
         {
@@ -738,11 +793,20 @@ impl VideoQoS {
         let now = self.now();
         for user in self.users.values_mut() {
             let cap = user.fps_cap();
+            let has_recent_loss = user.delay.last_loss_at.map_or(false, |t| {
+                now.saturating_duration_since(t).as_secs() < BROKEN_PROBE_SECS
+            });
+            let fps_probe_secs =
+                if has_recent_loss || user.delay.quic_queue_ms >= QUIC_QUEUE_HOLD_MS {
+                    BROKEN_PROBE_SECS
+                } else {
+                    BROKEN_COOLDOWN_SECS
+                };
             if user.delay.fps.is_some_and(|fps| fps < cap)
                 && !user.delay.needs_bitrate_reduction()
                 && user.delay.stall_ticks == 0
                 && user.delay.last_congestion_at.map_or(false, |t| {
-                    now.saturating_duration_since(t).as_secs() >= BROKEN_PROBE_SECS
+                    now.saturating_duration_since(t).as_secs() >= fps_probe_secs
                 })
             {
                 if let Some(fps) = user.delay.fps.as_mut() {
@@ -880,6 +944,10 @@ impl VideoQoS {
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
         let any_frame_loss = self.users.values().any(|u| u.delay.unrecovered_frames > 0);
+        let any_quic_bloat = self
+            .users
+            .values()
+            .any(|u| u.delay.quic_bad_rtt_samples >= 2);
         let in_hold_band = self.users.values().any(|u| u.delay.in_fec_hold_band());
         let climbed_recently = self.last_climb_at.map_or(false, |t| {
             self.since(t).as_secs() <= RECENT_CLIMB_WINDOW_SECS
@@ -902,7 +970,7 @@ impl VideoQoS {
         // comes down hard.  Increases need every viewer below the threshold.
         if let Some(factor) = reduction {
             v = current_ratio * factor;
-            if any_frame_loss || climbed_recently {
+            if any_frame_loss || any_quic_bloat || climbed_recently {
                 self.broken_ratio = Some(
                     self.broken_ratio
                         .map_or(current_ratio, |b| b.min(current_ratio).max(min)),
@@ -930,6 +998,26 @@ impl VideoQoS {
                 && current_ratio >= BR_SPEED
             {
                 v = ratio_add_150kbps;
+            }
+        }
+
+        if current_bitrate > 0 {
+            let bbr_cap = self
+                .users
+                .values()
+                .filter(|u| {
+                    u.delay.quic_queue_ms >= QUIC_QUEUE_HOLD_MS
+                        || u.delay.loss >= LOSS_HOLD_THRESHOLD
+                        || u.delay.unrecovered_frames > 0
+                })
+                .filter_map(|u| u.delay.bbr_kbps)
+                .min();
+            if let Some(bbr_kbps) = bbr_cap {
+                let bbr_ratio =
+                    ((bbr_kbps as f32 * 0.90) * current_ratio / (current_bitrate as f32)).max(min);
+                if v > bbr_ratio {
+                    v = bbr_ratio;
+                }
             }
         }
 
@@ -1237,6 +1325,83 @@ mod tests {
         assert!(
             qos.fps() > 12,
             "degraded FPS should step up after 60 s clean even in FEC hold band"
+        );
+    }
+
+    #[test]
+    fn quic_rtt_bufferbloat_holds_then_cuts_proactively_with_bbr_ceiling() {
+        let mut qos = abr_qos();
+        qos.ratio = 1.0;
+        qos.store_bitrate(10_000);
+
+        // Establish 10 ms clean QUIC base RTT; app-limited cwnd does NOT clamp clean path.
+        qos.user_media_path(1, 0.0, 10, 40_000);
+        qos.advance_ms(3000);
+        qos.user_network_delay(1, 10);
+        qos.update_display_data("disp", 30);
+        assert!(
+            qos.ratio() > 1.0,
+            "clean app-limited path must not be clamped"
+        );
+
+        // Early queue growth (80 ms => +70 ms excess) enters hold band and stops climbing.
+        let held = qos.ratio();
+        qos.user_media_path(1, 0.0, 80, 1_000_000);
+        qos.advance_ms(3000);
+        qos.user_network_delay(1, 10);
+        qos.update_display_data("disp", 30);
+        assert_eq!(
+            qos.ratio(),
+            held,
+            "60..120ms QUIC queue inflation must hold ratio"
+        );
+
+        // Sustained bufferbloat (160 ms => +150 ms excess for 2 samples) cuts proactively at 0% loss
+        // and respects 90% of BBR cwnd/rtt (60_000 * 8 / 160 = 3000 kbps => 2700 kbps ceiling).
+        qos.user_media_path(1, 0.0, 160, 60_000);
+        qos.advance_ms(3000);
+        qos.user_media_path(1, 0.0, 160, 60_000);
+        assert!(
+            qos.ratio() < held * 0.5,
+            "BBR ceiling + bloat cut should drop ratio from {held} to {}",
+            qos.ratio()
+        );
+        assert!(qos.broken_ratio.is_some());
+    }
+
+    #[test]
+    fn rtt_only_congestion_recovers_fps_after_10s_while_loss_waits_60s() {
+        // RTT-only congestion (no packet/frame loss): FPS recovers after 10 s once queue clears.
+        let mut qos = abr_qos();
+        qos.users.get_mut(&1).unwrap().delay.fps = Some(12);
+        qos.users.get_mut(&1).unwrap().delay.last_congestion_at = Some(qos.now());
+        qos.adjust_fps();
+        assert_eq!(qos.fps(), 12);
+        qos.advance_ms(BROKEN_COOLDOWN_SECS * 1000);
+        qos.update_display_data("disp", 30);
+        assert!(
+            qos.fps() > 12,
+            "RTT-only congestion should recover FPS after 10 s"
+        );
+
+        // Actual frame loss: FPS stays held at 10 s and recovers only after 60 s.
+        let mut qos_loss = abr_qos();
+        qos_loss.users.get_mut(&1).unwrap().delay.fps = Some(12);
+        qos_loss.user_frame_loss(1, 2);
+        qos_loss.users.get_mut(&1).unwrap().delay.unrecovered_frames = 0;
+        qos_loss.adjust_fps();
+        qos_loss.advance_ms(BROKEN_COOLDOWN_SECS * 1000);
+        qos_loss.update_display_data("disp", 30);
+        assert_eq!(
+            qos_loss.fps(),
+            12,
+            "loss-induced drop must wait 60 s before FPS probe"
+        );
+        qos_loss.advance_ms((BROKEN_PROBE_SECS - BROKEN_COOLDOWN_SECS) * 1000);
+        qos_loss.update_display_data("disp", 30);
+        assert!(
+            qos_loss.fps() > 12,
+            "loss-induced drop should recover FPS after 60 s"
         );
     }
 
