@@ -40,7 +40,6 @@ use base::{
     all(target_os = "macos", feature = "unix-file-copy-paste")
 ))]
 use clipboard::ContextSend;
-use crossbeam_queue::ArrayQueue;
 #[cfg(not(target_os = "ios"))]
 use hbb_common::tokio::sync::mpsc::error::TryRecvError;
 use hbb_common::{
@@ -108,6 +107,11 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    media_path: Option<Arc<crate::relay_media::MediaPath>>,
+    mouse_seq: u32,
+    last_unsynced_move: Option<MouseEvent>,
+    held_mouse_buttons: u8,
+    held_keys: HashSet<u64>,
 }
 
 #[derive(Default)]
@@ -117,6 +121,7 @@ struct ParsedPeerInfo {
     idd_impl: String,
     support_view_camera: bool,
     support_terminal: bool,
+    support_input_heartbeat: bool,
 }
 
 impl ParsedPeerInfo {
@@ -164,6 +169,11 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            media_path: None,
+            mouse_seq: 0,
+            last_unsynced_move: None,
+            held_mouse_buttons: 0,
+            held_keys: Default::default(),
         }
     }
 
@@ -325,6 +335,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 if !direct && media_path.is_some() {
                     self.handler.set_connection_type(is_secured, direct, "QUIC");
                 }
+                self.media_path = media_path.clone();
+                self.last_unsynced_move = None;
+                self.held_mouse_buttons = 0;
+                self.held_keys.clear();
+                let mut reliable_gap_timer =
+                    crate::rustdesk_interval(time::interval(Duration::from_millis(30)));
+                reliable_gap_timer.tick().await;
+                let mut heartbeat_timer =
+                    crate::rustdesk_interval(time::interval(Duration::from_millis(50)));
+                heartbeat_timer.tick().await;
 
                 loop {
                     tokio::select! {
@@ -413,6 +433,27 @@ impl<T: InvokeUiSession> Remote<T> {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
                         }
+                        _ = reliable_gap_timer.tick(), if self.video_threads.values().any(|t| t.video_fifo.has_pending_reliable()) => {
+                            let now = std::time::Instant::now();
+                            for (&display, thread) in self.video_threads.iter() {
+                                let outcome = thread.video_fifo.expire_pending(now);
+                                if outcome.overflowed {
+                                    self.handler.request_key_frame(display as _);
+                                }
+                                if outcome.ready_pushed > 0 {
+                                    thread.video_sender.send(MediaData::VideoQueue).ok();
+                                }
+                            }
+                        }
+                        _ = heartbeat_timer.tick(), if self.is_connected && self.peer_info.support_input_heartbeat && (self.held_mouse_buttons != 0 || !self.held_keys.is_empty()) => {
+                            let mask = (self.held_mouse_buttons as u32)
+                                | if self.held_keys.is_empty() { 0 } else { 0x100 };
+                            let mut misc = Misc::new();
+                            misc.set_input_heartbeat(mask);
+                            let mut hb = Message::new();
+                            hb.set_misc(misc);
+                            self.send_datagram_or_reliable(&hb, &mut peer).await;
+                        }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
@@ -488,6 +529,19 @@ impl<T: InvokeUiSession> Remote<T> {
                                 *v.frame_count.write().unwrap() = 0;
                             });
                             self.fps_control(direct, fps.clone(), &mut peer).await;
+                            if self.is_connected && self.peer_info.support_input_heartbeat {
+                                if let Some(lost) = media_path
+                                    .as_ref()
+                                    .map(|m| m.take_unrecovered_frames())
+                                    .filter(|&n| n > 0)
+                                {
+                                    let mut misc = Misc::new();
+                                    misc.set_video_frame_loss(lost.min(u32::MAX as u64) as u32);
+                                    let mut msg = Message::new();
+                                    msg.set_misc(misc);
+                                    self.send_datagram_or_reliable(&msg, &mut peer).await;
+                                }
+                            }
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -511,6 +565,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
+                self.media_path = None;
+                self.last_unsynced_move = None;
+                self.held_mouse_buttons = 0;
+                self.held_keys.clear();
                 // End the relay leg with the session. Left open by a lingering stream, the
                 // connection keeps the peer's slots (privacy mode ownership among them) until
                 // the relay's write timeout notices.
@@ -762,6 +820,72 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    async fn send_datagram_or_reliable(&mut self, msg: &Message, peer: &mut Stream) {
+        if let Some(media) = self.media_path.as_ref() {
+            if media.supports_input_datagram() {
+                if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(msg) {
+                    if media.send_message(&bytes) {
+                        return;
+                    }
+                }
+            }
+        }
+        allow_err!(self.send_msg(peer, msg).await);
+    }
+
+    async fn handle_outgoing_input(&mut self, msg: &mut Message, peer: &mut Stream) -> bool {
+        if !self.is_connected {
+            return false;
+        }
+        match &mut msg.union {
+            Some(message::Union::MouseEvent(me)) => {
+                self.mouse_seq = self.mouse_seq.wrapping_add(1).max(1);
+                me.seq = self.mouse_seq;
+                let evt_type = me.mask & crate::input::MOUSE_TYPE_MASK;
+                let buttons = ((me.mask >> 3) & 0xFF) as u8;
+                if evt_type == crate::input::MOUSE_TYPE_MOVE {
+                    if let Some(media) = self.media_path.as_ref() {
+                        if media.supports_input_datagram() {
+                            let move_copy = me.clone();
+                            if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(msg) {
+                                if media.send_message(&bytes) {
+                                    self.last_unsynced_move = Some(move_copy);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    self.last_unsynced_move = None;
+                    return false;
+                }
+                match evt_type {
+                    crate::input::MOUSE_TYPE_DOWN => self.held_mouse_buttons |= buttons,
+                    crate::input::MOUSE_TYPE_UP => self.held_mouse_buttons &= !buttons,
+                    _ => {}
+                }
+                if evt_type != crate::input::MOUSE_TYPE_MOVE_RELATIVE {
+                    if let Some(unsynced) = self.last_unsynced_move.take() {
+                        let mut move_msg = Message::new();
+                        move_msg.set_mouse_event(unsynced);
+                        allow_err!(self.send_msg(peer, &move_msg).await);
+                    }
+                }
+                false
+            }
+            Some(message::Union::KeyEvent(ke)) => {
+                if let Some(tok) = key_event_token(ke) {
+                    if ke.down && !ke.press {
+                        self.held_keys.insert(tok);
+                    } else if !ke.down && !ke.press {
+                        self.held_keys.remove(&tok);
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Send on the connection that carries the message: clipboard traffic takes its own relay
     /// connection when one is open, everything else stays on the session connection. Bulk traffic
     /// is only queued, never written here, since a transfer that had to wait for flow control
@@ -931,7 +1055,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(msg) => {
-                let msg = self.trusted_device.outgoing(msg);
+                let mut msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
                 // itself.
@@ -951,7 +1075,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         return true;
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => {
+                    Some(message::Union::Clipboard(_))
+                    | Some(message::Union::MultiClipboards(_)) => {
                         self.initial_clipboard_pending = false;
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -968,24 +1093,26 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         Some(misc::Union::RefreshVideo(_)) => {
                             self.video_threads.iter().for_each(|(_, v)| {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.video_fifo.push_discard();
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.video_fifo.push_discard();
                             }
                         }
                         Some(misc::Union::RequestKeyFrame(display)) => {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
-                                *v.discard_queue.write().unwrap() = true;
+                                v.video_fifo.push_discard();
                             }
                         }
                         _ => {}
                     },
                     _ => {}
                 }
-                allow_err!(self.send_msg(peer, &msg).await);
+                if !self.handle_outgoing_input(&mut msg, peer).await {
+                    allow_err!(self.send_msg(peer, &msg).await);
+                }
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
                 log::info!("send files, is remote {}", is_remote);
@@ -1702,7 +1829,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let max_queue_len = self
             .video_threads
             .iter()
-            .map(|v| v.1.video_queue.read().unwrap().len())
+            .map(|v| v.1.video_fifo.len())
             .max()
             .unwrap_or_default();
         let min_decode_fps = self
@@ -1728,7 +1855,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
             let ctl = &mut thread.fps_control;
-            let len = thread.video_queue.read().unwrap().len();
+            let len = thread.video_fifo.len();
             let decode_fps = thread.decode_fps.read().unwrap().clone()?;
             let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
             if ctl.inactive_counter > inactive_threshold {
@@ -1778,14 +1905,13 @@ impl<T: InvokeUiSession> Remote<T> {
         // send refresh
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
-            let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
+            let queue_len = thread.video_fifo.len();
+            let tolerable = std::cmp::min(min_decode_fps, thread.video_fifo.capacity() / 2);
             if ctl.refresh_times < 20 // enough
-                    && (video_queue.len() > tolerable
+                    && (queue_len > tolerable
                             && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
             {
                 // Refresh causes client set_display, left frames cause flickering.
-                drop(video_queue);
                 self.handler.request_key_frame(*display as _);
                 log::info!("Refresh display {} to reduce delay", display);
                 ctl.refresh_times += 1;
@@ -1857,25 +1983,18 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
-                    if Self::contains_key_frame(&vf) {
-                        thread
-                            .video_sender
-                            .send(MediaData::VideoFrame(Box::new(vf)))
-                            .ok();
-                    } else {
-                        if media_gap > 0 {
-                            // The frame this one references never arrived, so decoding it
-                            // paints colour blocks instead of reporting an error. Drop the
-                            // queue and let the decoder thread ask for a key frame.
-                            *thread.discard_queue.write().unwrap() = true;
-                        }
-                        let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
-                            self.handler.request_key_frame(display as _);
-                        } else {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
-                        }
+                    let is_key = Self::contains_key_frame(&vf);
+                    let outcome = thread.video_fifo.push_frame(
+                        vf,
+                        is_key,
+                        media_gap,
+                        std::time::Instant::now(),
+                    );
+                    if outcome.overflowed {
+                        self.handler.request_key_frame(display as _);
+                    }
+                    if outcome.ready_pushed > 0 {
+                        thread.video_sender.send(MediaData::VideoQueue).ok();
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
@@ -1892,88 +2011,85 @@ impl<T: InvokeUiSession> Remote<T> {
                         return false;
                     }
                 }
-                Some(message::Union::LoginResponse(lr)) => match self
-                    .trusted_device
-                    .respond(lr, &self.handler)
-                    .await
-                    .union
-                {
-                    Some(login_response::Union::Error(err)) => {
-                        if !self.handler.handle_login_error(&err) {
-                            return false;
-                        }
-                    }
-                    Some(login_response::Union::PeerInfo(pi)) => {
-                        let peer_version = pi.version.clone();
-                        let peer_platform = pi.platform.clone();
-                        self.set_peer_info(&pi);
-                        if self.handler.is_view_camera() {
-                            if !self.check_view_camera_support(&peer_version, &peer_platform) {
-                                self.handler.lc.write().unwrap().handle_peer_info(&pi);
+                Some(message::Union::LoginResponse(lr)) => {
+                    match self.trusted_device.respond(lr, &self.handler).await.union {
+                        Some(login_response::Union::Error(err)) => {
+                            if !self.handler.handle_login_error(&err) {
                                 return false;
                             }
                         }
-                        if self.handler.is_terminal() {
-                            if !self.check_terminal_support(&peer_version) {
-                                self.handler.lc.write().unwrap().handle_peer_info(&pi);
-                                return false;
+                        Some(login_response::Union::PeerInfo(pi)) => {
+                            let peer_version = pi.version.clone();
+                            let peer_platform = pi.platform.clone();
+                            self.set_peer_info(&pi);
+                            if self.handler.is_view_camera() {
+                                if !self.check_view_camera_support(&peer_version, &peer_platform) {
+                                    self.handler.lc.write().unwrap().handle_peer_info(&pi);
+                                    return false;
+                                }
                             }
-                        }
-                        self.handler.handle_peer_info(pi);
-                        #[cfg(all(target_os = "windows", not(feature = "flutter")))]
-                        self.check_clipboard_file_context();
-                        if self.handler.is_default() {
-                            // Startup notifications must see the current sessions' clipboard requirements.
-                            #[cfg(feature = "flutter")]
-                            #[cfg(not(target_os = "ios"))]
-                            crate::flutter::update_text_clipboard_required();
+                            if self.handler.is_terminal() {
+                                if !self.check_terminal_support(&peer_version) {
+                                    self.handler.lc.write().unwrap().handle_peer_info(&pi);
+                                    return false;
+                                }
+                            }
+                            self.handler.handle_peer_info(pi);
+                            #[cfg(all(target_os = "windows", not(feature = "flutter")))]
+                            self.check_clipboard_file_context();
+                            if self.handler.is_default() {
+                                // Startup notifications must see the current sessions' clipboard requirements.
+                                #[cfg(feature = "flutter")]
+                                #[cfg(not(target_os = "ios"))]
+                                crate::flutter::update_text_clipboard_required();
 
-                            #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
-                            crate::flutter::update_file_clipboard_required();
+                                #[cfg(all(feature = "flutter", feature = "unix-file-copy-paste"))]
+                                crate::flutter::update_file_clipboard_required();
 
-                            #[cfg(feature = "flutter")]
-                            #[cfg(not(target_os = "ios"))]
-                            let rx = Client::try_start_clipboard(None);
-                            #[cfg(not(feature = "flutter"))]
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            let rx = Client::try_start_clipboard(Some(
-                                crate::client::ClientClipboardContext {
-                                    cfg: self.handler.get_permission_config(),
-                                    tx: self.sender.clone(),
-                                    #[cfg(feature = "unix-file-copy-paste")]
-                                    is_file_supported: crate::is_support_file_copy_paste(
-                                        &peer_version,
-                                    ),
-                                },
-                            ));
-                            // To make sure current text clipboard data is updated.
-                            #[cfg(not(target_os = "ios"))]
-                            if let Some(mut rx) = rx {
-                                timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
+                                #[cfg(feature = "flutter")]
+                                #[cfg(not(target_os = "ios"))]
+                                let rx = Client::try_start_clipboard(None);
+                                #[cfg(not(feature = "flutter"))]
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                let rx = Client::try_start_clipboard(Some(
+                                    crate::client::ClientClipboardContext {
+                                        cfg: self.handler.get_permission_config(),
+                                        tx: self.sender.clone(),
+                                        #[cfg(feature = "unix-file-copy-paste")]
+                                        is_file_supported: crate::is_support_file_copy_paste(
+                                            &peer_version,
+                                        ),
+                                    },
+                                ));
+                                // To make sure current text clipboard data is updated.
+                                #[cfg(not(target_os = "ios"))]
+                                if let Some(mut rx) = rx {
+                                    timeout(CLIPBOARD_INTERVAL, rx.recv()).await.ok();
+                                }
+
+                                // `is_connected`` becomes true after the first PeerInfo.
+                                // Reconnects create a new Remote. Refreshes after a generation change
+                                // use a separate entry point and are not blocked by this guard.
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                if !self.is_connected
+                                    && self.handler.is_text_clipboard_required()
+                                    && self.handler.lc.read().unwrap().sync_init_clipboard.v
+                                {
+                                    self.start_initial_clipboard_sync();
+                                }
+                                // to-do: Android, is `sync_init_clipboard` really needed?
+                                // https://github.com/rustdesk/rustdesk/discussions/9010
                             }
 
-                            // `is_connected`` becomes true after the first PeerInfo.
-                            // Reconnects create a new Remote. Refreshes after a generation change
-                            // use a separate entry point and are not blocked by this guard.
-                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            if !self.is_connected
-                                && self.handler.is_text_clipboard_required()
-                                && self.handler.lc.read().unwrap().sync_init_clipboard.v
-                            {
-                                self.start_initial_clipboard_sync();
+                            if self.handler.is_file_transfer() {
+                                self.handler.load_last_jobs();
                             }
-                            // to-do: Android, is `sync_init_clipboard` really needed?
-                            // https://github.com/rustdesk/rustdesk/discussions/9010
-                        }
 
-                        if self.handler.is_file_transfer() {
-                            self.handler.load_last_jobs();
+                            self.is_connected = true;
                         }
-
-                        self.is_connected = true;
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 Some(message::Union::CursorData(cd)) if self.dedupes_cursors() => {
                     self.set_cursor_data_by_content(cd);
                 }
@@ -2749,6 +2865,7 @@ impl<T: InvokeUiSession> Remote<T> {
         // Check features field for terminal support
         if let Some(features) = pi.features.as_ref() {
             self.peer_info.support_terminal = features.terminal;
+            self.peer_info.support_input_heartbeat = features.input_heartbeat;
         }
 
         if let Ok(platform_additions) =
@@ -3034,28 +3151,25 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn new_video_thread(&mut self, display: usize) {
-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        let video_fifo = Arc::new(crate::client::video_queue::VideoFifo::new());
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
-        let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
-            video_queue: video_queue.clone(),
+            video_fifo: video_fifo.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
             frame_count: frame_count.clone(),
             fps_control: Default::default(),
-            discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
             video_receiver,
-            video_queue,
+            video_fifo,
             decode_fps,
             self.chroma.clone(),
-            discard_queue,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
@@ -3281,6 +3395,17 @@ impl RemoveJob {
     }
 }
 
+fn key_event_token(ke: &KeyEvent) -> Option<u64> {
+    let tag: u64 = match &ke.union {
+        Some(key_event::Union::ControlKey(ck)) => (1u64 << 56) | (ck.value() as u32 as u64),
+        Some(key_event::Union::Chr(c)) => (2u64 << 56) | (*c as u64),
+        Some(key_event::Union::Unicode(u)) => (3u64 << 56) | (*u as u64),
+        Some(key_event::Union::Win2winHotkey(w)) => (4u64 << 56) | (*w as u64),
+        _ => return None,
+    };
+    Some(tag | ((ke.mode.value() as u32 as u64) << 48))
+}
+
 #[derive(Debug, Default)]
 struct FpsControl {
     refresh_times: usize,
@@ -3290,18 +3415,17 @@ struct FpsControl {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_fifo: Arc<crate::client::video_queue::VideoFifo>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,
-    discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
 }
 
 impl Drop for VideoThread {
     fn drop(&mut self) {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
-        *self.discard_queue.write().unwrap() = true;
+        self.video_fifo.push_discard();
     }
 }
 
@@ -3380,11 +3504,10 @@ mod tests {
         remote.video_threads.insert(
             0,
             VideoThread {
-                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                video_fifo: Arc::new(crate::client::video_queue::VideoFifo::new()),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
                 frame_count: Default::default(),
-                discard_queue: Default::default(),
                 fps_control: Default::default(),
             },
         );

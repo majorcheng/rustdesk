@@ -5,11 +5,15 @@
 //! committed to it: a peer that does not know the protocol never answers, and the caller
 //! keeps media on the reliable stream exactly as before.
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
 
 use hbb_common::{
     anyhow::anyhow,
@@ -20,8 +24,10 @@ use hbb_common::{
 };
 use quinn::SendDatagramError;
 
-use crate::quic_relay::QuicRelayTransport;
-use crate::relay_datagram::{self, Complete, Frame, Reassembler, MIN_USABLE_MTU};
+use crate::{
+    quic_relay::QuicRelayTransport,
+    relay_datagram::{self, Complete, Frame, Reassembler, CAP_INPUT_DATAGRAM, MIN_USABLE_MTU},
+};
 
 /// Wait between probes. Short enough to settle before the first frame, long enough not to
 /// crowd the reliable stream's handshake.
@@ -36,6 +42,10 @@ const MTU_RECHECK: Duration = Duration::from_secs(2);
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// Shortest window a loss sample may cover, so a handful of packets cannot swing it.
 const LOSS_WINDOW: Duration = Duration::from_secs(1);
+/// How often to check whether a held out-of-order frame's missing predecessor timed out.
+const REORDER_POLL: Duration = Duration::from_millis(5);
+/// Capability bits advertised by this build in `KIND_PROBE` / `KIND_PROBE_ACK`.
+const LOCAL_CAPS: u8 = CAP_INPUT_DATAGRAM;
 /// Frames waiting for the message loop. A full queue drops the newest frame instead of
 /// growing, which is what a live stream wants: buffering only adds latency.
 const QUEUE_FRAMES: usize = 32;
@@ -103,6 +113,8 @@ pub struct MediaPath {
     transport: Arc<QuicRelayTransport>,
     /// Negotiated shard size, or 0 while not negotiated.
     mtu: AtomicUsize,
+    /// Optional capability bitmask reported by the peer in its probe/ack.
+    peer_caps: AtomicU8,
     /// Last frame id handed out; 0 means none yet.
     next_frame: AtomicU64,
     /// Frames handed to the datagram path since the last report.
@@ -116,6 +128,8 @@ pub struct MediaPath {
     /// Frames that never reached the message loop, carried to the next frame so its hole
     /// still reaches the receiver.
     pending_gap: AtomicU64,
+    /// Post-FEC unrecovered frame count accumulated since the caller last reported it.
+    unrecovered_frames: AtomicU64,
     /// Loss sampling state: when the last window started, and the counters it started at.
     loss: Mutex<Option<(Instant, u64, u64)>>,
     incoming: mpsc::Sender<Complete>,
@@ -135,6 +149,21 @@ impl MediaPath {
             0 => None,
             mtu => Some(mtu),
         }
+    }
+
+    /// Capability bits advertised by the peer in `KIND_PROBE` / `KIND_PROBE_ACK`.
+    pub fn peer_caps(&self) -> u8 {
+        self.peer_caps.load(Ordering::Relaxed)
+    }
+
+    /// Whether the peer's server loop drains incoming `KIND_MESSAGE` datagrams.
+    pub fn supports_input_datagram(&self) -> bool {
+        self.mtu().is_some() && (self.peer_caps() & CAP_INPUT_DATAGRAM != 0)
+    }
+
+    /// Take post-FEC unrecovered frame count accumulated on receive since the last read.
+    pub fn take_unrecovered_frames(&self) -> u64 {
+        self.unrecovered_frames.swap(0, Ordering::Relaxed)
     }
 
     /// Send one media frame, chunked and parity-protected, without any retransmission.
@@ -254,12 +283,14 @@ pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPa
     let path = Arc::new(MediaPath {
         transport,
         mtu: AtomicUsize::new(0),
+        peer_caps: AtomicU8::new(0),
         next_frame: AtomicU64::new(0),
         frames: AtomicU64::new(0),
         datagrams: AtomicU64::new(0),
         too_large: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         pending_gap: AtomicU64::new(0),
+        unrecovered_frames: AtomicU64::new(0),
         loss: Mutex::new(None),
         incoming: tx,
         messages: messages_tx,
@@ -278,6 +309,30 @@ pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPa
     path
 }
 
+fn deliver_frames(path: &MediaPath, first_frame: &mut bool, frames: Vec<Complete>) {
+    for mut frame in frames {
+        if std::mem::replace(first_frame, false) {
+            log::info!(
+                "Media datagram frame reassembled, {} bytes",
+                frame.payload.len()
+            );
+        }
+        if frame.gap > 0 {
+            path.unrecovered_frames
+                .fetch_add(frame.gap, Ordering::Relaxed);
+        }
+        // A frame dropped here never reaches the loop, so nobody would
+        // learn of its hole; carry it to the next frame instead.
+        frame.gap += path.pending_gap.swap(0, Ordering::Relaxed);
+        // A full queue or a gone message loop both mean the same thing
+        // for live media: drop the frame instead of waiting for it.
+        if let Err(err) = path.incoming.try_send(frame) {
+            let gap = err.into_inner().gap + 1;
+            path.pending_gap.fetch_add(gap, Ordering::Relaxed);
+        }
+    }
+}
+
 async fn run(path: Arc<MediaPath>) {
     let mut local = match path.local_mtu() {
         Some(mtu) => mtu,
@@ -289,12 +344,15 @@ async fn run(path: Arc<MediaPath>) {
             return;
         }
     };
-    let mut probe = Bytes::from(relay_datagram::encode_probe(local));
+    let mut probe = Bytes::from(relay_datagram::encode_probe_with_caps(local, LOCAL_CAPS));
     let mut attempts = 0usize;
     let mut reassembler = Reassembler::default();
     let mut first_frame = true;
     let mut interval = tokio::time::interval(PROBE_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reorder_tick = tokio::time::interval(REORDER_POLL);
+    reorder_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    reorder_tick.tick().await;
     let mut recheck = tokio::time::interval(MTU_RECHECK);
     recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
     recheck.tick().await;
@@ -312,12 +370,14 @@ async fn run(path: Arc<MediaPath>) {
                 };
                 match relay_datagram::parse(&datagram) {
                     Some(Frame::Probe { mtu }) => {
+                        let caps = relay_datagram::parse_probe_caps(&datagram);
+                        path.peer_caps.store(caps, Ordering::Relaxed);
                         let own = path.transport.max_datagram_size().unwrap_or(0);
                         let reply = if own >= MIN_USABLE_MTU {
                             let negotiated = mtu.min(own);
                             path.set_mtu(negotiated);
                             log::info!("Media datagrams opened by peer probe, {} bytes per shard", negotiated);
-                            relay_datagram::encode_probe_ack(own)
+                            relay_datagram::encode_probe_ack_with_caps(own, LOCAL_CAPS)
                         } else {
                             relay_datagram::encode_probe_nack()
                         };
@@ -326,6 +386,8 @@ async fn run(path: Arc<MediaPath>) {
                         }
                     }
                     Some(Frame::ProbeAck { mtu }) => {
+                        let caps = relay_datagram::parse_probe_caps(&datagram);
+                        path.peer_caps.store(caps, Ordering::Relaxed);
                         let negotiated = mtu.min(local);
                         if path.mtu().map_or(true, |mtu| negotiated > mtu) {
                             path.set_mtu(negotiated);
@@ -352,29 +414,21 @@ async fn run(path: Arc<MediaPath>) {
                         let _ = path.messages.try_send(payload.to_vec());
                     }
                     Some(Frame::Data(shard)) => {
-                        if let Some(mut frame) = reassembler.push(shard) {
-                            if std::mem::replace(&mut first_frame, false) {
-                                log::info!("Media datagram frame reassembled, {} bytes", frame.payload.len());
-                            }
-                            // A frame dropped here never reaches the loop, so nobody would
-                            // learn of its hole; carry it to the next frame instead.
-                            frame.gap += path.pending_gap.swap(0, Ordering::Relaxed);
-                            // A full queue or a gone message loop both mean the same thing
-                            // for live media: drop the frame instead of waiting for it.
-                            if let Err(err) = path.incoming.try_send(frame) {
-                                let gap = err.into_inner().gap + 1;
-                                path.pending_gap.fetch_add(gap, Ordering::Relaxed);
-                            }
-                        }
+                        let frames = reassembler.push_reordered(shard, Instant::now());
+                        deliver_frames(&path, &mut first_frame, frames);
                     }
                     None => log::trace!("Unknown media datagram, ignoring"),
                 }
+            }
+            _ = reorder_tick.tick(), if reassembler.has_pending_gap() => {
+                let frames = reassembler.expire_reordered(Instant::now());
+                deliver_frames(&path, &mut first_frame, frames);
             }
             _ = recheck.tick() => {
                 let current = path.transport.max_datagram_size().unwrap_or(0);
                 if current > local {
                     local = current;
-                    probe = Bytes::from(relay_datagram::encode_probe(local));
+                    probe = Bytes::from(relay_datagram::encode_probe_with_caps(local, LOCAL_CAPS));
                     attempts = 0;
                     log::debug!("Media path MTU grew to {}, probing again", local);
                     if let Err(err) = path.transport.send_datagram(probe.clone()) {

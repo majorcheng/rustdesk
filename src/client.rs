@@ -7,7 +7,6 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     Device, Host, StreamConfig,
 };
-use crossbeam_queue::ArrayQueue;
 use magnum_opus::{Channels::*, Decoder as AudioDecoder};
 #[cfg(not(target_os = "linux"))]
 use ringbuf::{ring_buffer::RbBase, Rb};
@@ -37,6 +36,11 @@ use crate::{
 };
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::check_clipboard_files, clipboard_file::unix_file_clip};
+use base::{
+    config::keys,
+    fs::JobType,
+    message_proto::{option_message::BoolOption, *},
+};
 pub use file_trait::FileManager;
 #[cfg(not(feature = "flutter"))]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -46,8 +50,8 @@ use hbb_common::{
     anyhow::{anyhow, Context},
     bail,
     config::{
-        self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
-        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
+        self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution, CONNECT_TIMEOUT,
+        READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
     },
     futures::future::{select_ok, BoxFuture, FutureExt},
     get_version_number, log,
@@ -70,11 +74,6 @@ use hbb_common::{
     webrtc::WebRTCStream,
     websocket::{check_ws, is_ws_endpoint},
     AddrMangle, ResultType, Stream,
-};
-use base::{
-    config::keys,
-    fs::JobType,
-    message_proto::{option_message::BoolOption, *},
 };
 pub use helper::*;
 use scrap::{
@@ -106,6 +105,7 @@ pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
 pub mod screenshot;
+pub mod video_queue;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -124,11 +124,9 @@ pub const LOGIN_SCREEN_WAYLAND: &str = "Wayland login screen is not supported";
 #[cfg(target_os = "linux")]
 pub const SCRAP_UBUNTU_HIGHER_REQUIRED: &str = "ubuntu-21-04-required";
 #[cfg(target_os = "linux")]
-pub const SCRAP_OTHER_VERSION_OR_X11_REQUIRED: &str =
-    "wayland-requires-higher-linux-version";
+pub const SCRAP_OTHER_VERSION_OR_X11_REQUIRED: &str = "wayland-requires-higher-linux-version";
 #[cfg(target_os = "linux")]
-pub const SCRAP_XDP_PORTAL_UNAVAILABLE: &str =
-    "xdp-portal-unavailable";
+pub const SCRAP_XDP_PORTAL_UNAVAILABLE: &str = "xdp-portal-unavailable";
 pub const SCRAP_X11_REQUIRED: &str = "x11 expected";
 pub const SCRAP_X11_REF_URL: &str = "https://rustdesk.com/docs/en/manual/linux/#x11-required";
 
@@ -992,9 +990,7 @@ impl Client {
                 if remaining.is_zero() {
                     break;
                 }
-                let timeout_ms = remaining
-                    .as_millis()
-                    .clamp(1, u64::MAX as u128) as u64;
+                let timeout_ms = remaining.as_millis().clamp(1, u64::MAX as u128) as u64;
                 let Some(msg_in) =
                     crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout_ms)).await
                 else {
@@ -1587,7 +1583,10 @@ impl Client {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.
-                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
+                log::warn!(
+                    "WebRTC secure handshake failed ({}), falling back to relay",
+                    e
+                );
                 drop(webrtc_guard.take());
                 match Self::request_relay(
                     peer_id,
@@ -1714,9 +1713,10 @@ impl Client {
                                 // requiring the peer to have SIGNED that fingerprint defeats a
                                 // rendezvous/relay MITM that swaps SDPs. Fail closed.
                                 if is_webrtc {
-                                    let actual_fp = conn.dtls_fingerprint(false).await.ok_or_else(
-                                        || anyhow!("WebRTC DTLS fingerprint unavailable"),
-                                    )?;
+                                    let actual_fp =
+                                        conn.dtls_fingerprint(false).await.ok_or_else(|| {
+                                            anyhow!("WebRTC DTLS fingerprint unavailable")
+                                        })?;
                                     if !dtls_fingerprint_bound(&signed_fp, &actual_fp) {
                                         bail!("WebRTC DTLS fingerprint not bound to peer identity (possible MITM)");
                                     }
@@ -1752,12 +1752,8 @@ impl Client {
                                         picked,
                                     },
                                 )?;
-                                crate::bulk_stream::open_controller(
-                                    conn,
-                                    &clip_key,
-                                    peer_bulk,
-                                )
-                                .await;
+                                crate::bulk_stream::open_controller(conn, &clip_key, peer_bulk)
+                                    .await;
                             } else {
                                 if is_webrtc {
                                     bail!("WebRTC handshake id mismatch (possible MITM)");
@@ -2103,7 +2099,9 @@ impl ClientClipboardHandler {
         if CLIPBOARD_STATE.lock().unwrap().running {
             #[cfg(feature = "unix-file-copy-paste")]
             if self.is_file_required() {
-                if let Some(urls) = check_clipboard_files(&mut self.ctx, ClipboardSide::Client, false) {
+                if let Some(urls) =
+                    check_clipboard_files(&mut self.ctx, ClipboardSide::Client, false)
+                {
                     if !urls.is_empty() {
                         #[cfg(target_os = "macos")]
                         if crate::clipboard::is_file_url_set_by_rustdesk(&urls) {
@@ -2427,7 +2425,9 @@ impl AudioHandler {
 
         self.sample_rate = (format0.sample_rate, config.sample_rate.0);
         let audio_resampler = create_audio_resampler(
-            format0.sample_rate, config.sample_rate.0, format0.channels as _,
+            format0.sample_rate,
+            config.sample_rate.0,
+            format0.channels as _,
         )?;
         let mut build_output_stream = |config: StreamConfig| match sample_format {
             cpal::SampleFormat::I8 => self.build_output_stream::<i8>(&config, &device),
@@ -2714,6 +2714,7 @@ impl VideoHandler {
     }
 
     /// Handle a new video frame.
+    #[allow(dead_code)]
     #[inline]
     pub fn handle_frame(
         &mut self,
@@ -2721,18 +2722,30 @@ impl VideoHandler {
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
+        self.handle_frame_ext(vf, pixelbuffer, chroma, true)
+    }
+
+    #[inline]
+    pub fn handle_frame_ext(
+        &mut self,
+        vf: VideoFrame,
+        pixelbuffer: &mut bool,
+        chroma: &mut Option<Chroma>,
+        convert_rgb: bool,
+    ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
         if format != self.decoder.format() {
             self.reset(Some(format));
         }
         match &vf.union {
             Some(frame) => {
-                let res = self.decoder.handle_video_frame(
+                let res = self.decoder.decode_video_frame(
                     frame,
                     &mut self.rgb,
                     &mut self.texture,
                     pixelbuffer,
                     chroma,
+                    convert_rgb,
                 );
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
@@ -3829,16 +3842,15 @@ impl LoginConfigHandler {
         };
         let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
         if avatar.is_empty() {
-            avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
-                "user_info",
-            ))
-            .ok()
-            .and_then(|x| {
-                x.get("avatar")
-                    .and_then(|x| x.as_str())
-                    .map(|x| x.trim().to_owned())
-            })
-            .unwrap_or_default();
+            avatar =
+                serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option("user_info"))
+                    .ok()
+                    .and_then(|x| {
+                        x.get("avatar")
+                            .and_then(|x| x.as_str())
+                            .map(|x| x.trim().to_owned())
+                    })
+                    .unwrap_or_default();
         }
         avatar = resolve_avatar_url(avatar);
         let mut display_name = get_builtin_option(keys::OPTION_DISPLAY_NAME);
@@ -4012,6 +4024,7 @@ impl LoginConfigHandler {
 }
 
 /// Media data.
+#[allow(dead_code)]
 pub enum MediaData {
     VideoQueue,
     VideoFrame(Box<VideoFrame>),
@@ -4023,10 +4036,203 @@ pub enum MediaData {
 
 pub type MediaSender = mpsc::Sender<MediaData>;
 
-/// How often a decoder that is dropping delta frames re-asks for a key frame. A key frame
-/// split across datagrams is dropped whole when one shard is missing, so one request is not
-/// enough: `discard_queue` stays set until a key frame arrives, and nothing else would re-ask.
-const KEY_FRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+struct VideoDecodeCtx<'a, T: InvokeUiSession> {
+    session: &'a Session<T>,
+    display: usize,
+    is_view_camera: bool,
+    fps: &'a Arc<RwLock<Option<usize>>>,
+    chroma: &'a Arc<RwLock<Option<Chroma>>>,
+    last_chroma: &'a mut Option<Chroma>,
+    count: &'a mut usize,
+    duration: &'a mut std::time::Duration,
+    skip_beginning: &'a mut usize,
+    key_gate: &'a mut video_queue::KeyGate,
+    reset_format: &'a mut Option<CodecFormat>,
+    video_handler: &'a mut Option<VideoHandler>,
+}
+
+fn ensure_video_handler<'a, T: InvokeUiSession>(
+    video_handler: &'a mut Option<VideoHandler>,
+    session: &Session<T>,
+    display: usize,
+    is_view_camera: bool,
+    format: CodecFormat,
+) -> &'a mut VideoHandler {
+    if video_handler.is_none() {
+        let mut handler = VideoHandler::new(format, display);
+        let (record_state, record_permission, id) = {
+            let lc = session.lc.read().unwrap();
+            (lc.record_state, lc.record_permission, lc.id.clone())
+        };
+        if record_state && record_permission {
+            handler.record_screen(true, id, display, is_view_camera);
+        }
+        *video_handler = Some(handler);
+    }
+    video_handler.as_mut().unwrap()
+}
+
+fn check_invalid_decoder<T: InvokeUiSession>(
+    session: &Session<T>,
+    video_handler: &Option<VideoHandler>,
+) {
+    let mut should_update_supported = false;
+    if let Some(handler) = video_handler.as_ref() {
+        if !handler.decoder.valid() || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER {
+            let mut lc = session.lc.write().unwrap();
+            let format = handler.decoder.format();
+            if !lc.mark_unsupported.contains(&format) {
+                lc.mark_unsupported.push(format);
+                should_update_supported = true;
+                log::info!(
+                    "mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}",
+                    handler.decoder.valid(),
+                    handler.fail_counter,
+                    lc.mark_unsupported
+                );
+            }
+        }
+    }
+    if should_update_supported {
+        session.send(Data::Message(
+            session.lc.read().unwrap().update_supported_decodings(),
+        ));
+    }
+}
+
+fn decode_video_batch<F, T>(
+    ctx: &mut VideoDecodeCtx<'_, T>,
+    video_fifo: &video_queue::VideoFifo,
+    video_callback: &mut F,
+) where
+    F: FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool),
+    T: InvokeUiSession,
+{
+    let batch_start = std::time::Instant::now();
+    let mut decoded_in_batch = 0usize;
+    let mut present_pixelbuffer = true;
+    let mut present_chroma = None;
+    let mut present_ready = false;
+
+    while decoded_in_batch < video_queue::BATCH_MAX_FRAMES {
+        let Some(entry) = video_fifo.pop_entry() else {
+            break;
+        };
+        let now = std::time::Instant::now();
+        let (vf, is_key, gap_before) = match entry {
+            video_queue::FifoEntry::DiscardPending => {
+                ctx.key_gate.on_discard(now);
+                continue;
+            }
+            video_queue::FifoEntry::Frame {
+                vf,
+                is_key,
+                gap_before,
+            } => (vf, is_key, gap_before),
+        };
+        let was_waiting = ctx.key_gate.is_waiting();
+        if let video_queue::GateAction::Discard { request_key_frame } =
+            ctx.key_gate.on_frame(is_key, gap_before, now)
+        {
+            if request_key_frame
+                && ctx
+                    .session
+                    .lc
+                    .read()
+                    .unwrap()
+                    .is_key_frame_request_supported()
+            {
+                if !was_waiting {
+                    log::info!(
+                        "Discarding video frames of display #{}, re-requested a key frame",
+                        vf.display
+                    );
+                }
+                ctx.session.request_key_frame(vf.display as _);
+            }
+            continue;
+        }
+        let frame_start = std::time::Instant::now();
+        let format = CodecFormat::from(&vf);
+        let recording = ctx.video_handler.as_ref().map_or(false, |h| h.record);
+        let skip_present = video_queue::should_skip_intermediate_present(
+            decoded_in_batch,
+            batch_start.elapsed(),
+            recording,
+            video_fifo.peek_next_is_contiguous_frame(),
+        );
+        let mut pixelbuffer = true;
+        let mut tmp_chroma = None;
+        let format_changed = {
+            let handler = ensure_video_handler(
+                ctx.video_handler,
+                ctx.session,
+                ctx.display,
+                ctx.is_view_camera,
+                format,
+            );
+            let changed = handler.decoder.format() != format;
+            if changed && *ctx.reset_format != Some(format) {
+                *ctx.reset_format = Some(format);
+                handler.reset(Some(format));
+            }
+            let res =
+                handler.handle_frame_ext(vf, &mut pixelbuffer, &mut tmp_chroma, !skip_present);
+            match res {
+                Ok(true) => {
+                    decoded_in_batch += 1;
+                    if !skip_present {
+                        present_pixelbuffer = pixelbuffer;
+                        present_chroma = tmp_chroma;
+                        present_ready = true;
+                    }
+                    changed
+                }
+                Err(e) => {
+                    log::error!("handle video frame error, {}", e);
+                    if ctx.key_gate.on_decode_error(std::time::Instant::now()) {
+                        ctx.session.request_key_frame(ctx.display as _);
+                    }
+                    check_invalid_decoder(ctx.session, ctx.video_handler);
+                    break;
+                }
+                Ok(false) => {
+                    if !skip_present {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        };
+        fps_calculate(
+            ctx.skip_beginning,
+            ctx.fps,
+            format_changed,
+            frame_start.elapsed(),
+            ctx.count,
+            ctx.duration,
+        );
+        check_invalid_decoder(ctx.session, ctx.video_handler);
+        if !skip_present {
+            break;
+        }
+    }
+
+    if present_ready {
+        if let Some(handler) = ctx.video_handler.as_mut() {
+            video_callback(
+                ctx.display,
+                &mut handler.rgb,
+                handler.texture.texture,
+                present_pixelbuffer,
+            );
+            if present_chroma.is_some() && *ctx.last_chroma != present_chroma {
+                *ctx.last_chroma = present_chroma;
+                *ctx.chroma.write().unwrap() = present_chroma;
+            }
+        }
+    }
+}
 
 /// Start video thread.
 ///
@@ -4037,10 +4243,9 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_fifo: Arc<video_queue::VideoFifo>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
-    discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4054,169 +4259,71 @@ pub fn start_video_thread<F, T>(
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
-        let mut video_handler = None;
+        let mut video_handler: Option<VideoHandler> = None;
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
-        let mut last_key_frame_request: Option<std::time::Instant> = None;
+        let mut key_gate = video_queue::KeyGate::default();
         let mut reset_format: Option<CodecFormat> = None;
-        loop {
-            if let Ok(data) = video_receiver.recv() {
-                match data {
-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let vf = match data {
-                            MediaData::VideoFrame(vf) => {
-                                *discard_queue.write().unwrap() = false;
-                                last_key_frame_request = None;
-                                *vf
-                            }
-                            MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
-                                    let discarding = *discard_queue.read().unwrap();
-                                    if discarding {
-                                        let now = std::time::Instant::now();
-                                        let due = last_key_frame_request
-                                            .map_or(true, |t| now.duration_since(t) >= KEY_FRAME_RETRY);
-                                        let supported = session
-                                            .lc
-                                            .read()
-                                            .unwrap()
-                                            .is_key_frame_request_supported();
-                                        if due && supported {
-                                            if last_key_frame_request.is_none() {
-                                                log::info!(
-                                                    "Discarding video frames of display #{}, re-requested a key frame",
-                                                    vf.display
-                                                );
-                                            }
-                                            last_key_frame_request = Some(now);
-                                            session.request_key_frame(vf.display as _);
-                                        }
-                                        continue;
-                                    }
-                                    vf
-                                } else {
-                                    continue;
-                                }
-                            }
-                            _ => {
-                                // unreachable!();
-                                continue;
-                            }
-                        };
-                        let display = vf.display as usize;
-                        let start = std::time::Instant::now();
-                        let format = CodecFormat::from(&vf);
-                        if video_handler.is_none() {
-                            let mut handler = VideoHandler::new(format, display);
-                            let record_state = session.lc.read().unwrap().record_state;
-                            let record_permission = session.lc.read().unwrap().record_permission;
-                            let id = session.lc.read().unwrap().id.clone();
-                            if record_state && record_permission {
-                                handler.record_screen(true, id, display, is_view_camera);
-                            }
-                            video_handler = Some(handler);
-                        }
-                        if let Some(handler) = video_handler.as_mut() {
-                            let mut pixelbuffer = true;
-                            let mut tmp_chroma = None;
-                            let format_changed = handler.decoder.format() != format;
-                            // The peer switches codec on its own once a decoder is reported
-                            // unsupported; without this the old decoder keeps failing until a
-                            // manual refresh rebuilds it.
-                            if format_changed && reset_format != Some(format) {
-                                reset_format = Some(format);
-                                handler.reset(Some(format));
-                            }
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
-                                Ok(true) => {
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        handler.texture.texture,
-                                        pixelbuffer,
-                                    );
 
-                                    // chroma
-                                    if tmp_chroma.is_some() && last_chroma != tmp_chroma {
-                                        last_chroma = tmp_chroma;
-                                        *chroma.write().unwrap() = tmp_chroma;
-                                    }
-
-                                    // fps calculation
-                                    fps_calculate(
-                                        &mut skip_beginning,
-                                        &fps,
-                                        format_changed,
-                                        start.elapsed(),
-                                        &mut count,
-                                        &mut duration,
-                                    );
-                                }
-                                Err(e) => {
-                                    // This is a simple workaround.
-                                    //
-                                    // I only see the following error:
-                                    // FailedCall("errcode=1 scrap::common::vpxcodec:libs\\scrap\\src\\common\\vpxcodec.rs:433:9")
-                                    // When switching from all displays to one display, the error occurs.
-                                    // eg:
-                                    // 1. Connect to a device with two displays (A and B).
-                                    // 2. Switch to display A. The error occurs.
-                                    // 3. If the error does not occur. Switch from A to display B. The error occurs.
-                                    //
-                                    // to-do: fix the error
-                                    log::error!("handle video frame error, {}", e);
-                                    // A damaged reference frame makes every following frame fail
-                                    // to decode. Throttle the request, or the sender gets one per
-                                    // decoded frame and spends the link on key frames.
-                                    let now = std::time::Instant::now();
-                                    if last_key_frame_request
-                                        .map_or(true, |t| now.duration_since(t) >= KEY_FRAME_RETRY)
-                                    {
-                                        last_key_frame_request = Some(now);
-                                        session.request_key_frame(display as _);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        // check invalid decoders
-                        let mut should_update_supported = false;
-                        if let Some(handler) = video_handler.as_mut() {
-                            if !handler.decoder.valid()
-                                || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
-                            {
-                                let mut lc = session.lc.write().unwrap();
-                                let format = handler.decoder.format();
-                                if !lc.mark_unsupported.contains(&format) {
-                                    lc.mark_unsupported.push(format);
-                                    should_update_supported = true;
-                                    log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);
-                                }
-                            }
-                        }
-                        if should_update_supported {
-                            session.send(Data::Message(
-                                session.lc.read().unwrap().update_supported_decodings(),
-                            ));
-                        }
-                    }
-                    MediaData::Reset => {
-                        if let Some(handler) = video_handler.as_mut() {
-                            handler.reset(None);
-                        }
-                    }
-                    MediaData::RecordScreen(start) => {
-                        let id = session.lc.read().unwrap().id.clone();
-                        if let Some(handler) = video_handler.as_mut() {
-                            handler.record_screen(start, id, display, is_view_camera);
-                        }
-                    }
-                    _ => {}
+        while let Ok(data) = video_receiver.recv() {
+            match data {
+                MediaData::VideoFrame(vf) => {
+                    video_fifo.push_frame(*vf, true, 0, std::time::Instant::now());
                 }
-            } else {
-                break;
+                MediaData::VideoQueue => {}
+                MediaData::Reset => {
+                    if let Some(handler) = video_handler.as_mut() {
+                        handler.reset(None);
+                    }
+                    continue;
+                }
+                MediaData::RecordScreen(start) => {
+                    let id = session.lc.read().unwrap().id.clone();
+                    if let Some(handler) = video_handler.as_mut() {
+                        handler.record_screen(start, id, display, is_view_camera);
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+            while video_fifo.has_entries() {
+                let mut ctx = VideoDecodeCtx {
+                    session: &session,
+                    display,
+                    is_view_camera,
+                    fps: &fps,
+                    chroma: &chroma,
+                    last_chroma: &mut last_chroma,
+                    count: &mut count,
+                    duration: &mut duration,
+                    skip_beginning: &mut skip_beginning,
+                    key_gate: &mut key_gate,
+                    reset_format: &mut reset_format,
+                    video_handler: &mut video_handler,
+                };
+                decode_video_batch(&mut ctx, &video_fifo, &mut video_callback);
+                // Handle any pending control commands between catch-up bursts.
+                while let Ok(ctrl) = video_receiver.try_recv() {
+                    match ctrl {
+                        MediaData::VideoFrame(vf) => {
+                            video_fifo.push_frame(*vf, true, 0, std::time::Instant::now());
+                        }
+                        MediaData::VideoQueue => {}
+                        MediaData::Reset => {
+                            if let Some(handler) = video_handler.as_mut() {
+                                handler.reset(None);
+                            }
+                        }
+                        MediaData::RecordScreen(start) => {
+                            let id = session.lc.read().unwrap().id.clone();
+                            if let Some(handler) = video_handler.as_mut() {
+                                handler.record_screen(start, id, display, is_view_camera);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         log::info!("Video decoder loop exits");
@@ -4682,12 +4789,7 @@ async fn is_switch_sides_back(conn_type: ConnType, interface: &impl Interface) -
         };
         (lc.id.clone(), uuid)
     };
-    if !request_local_switch_sides_uuid(
-        &id,
-        &uuid,
-        crate::ipc::SwitchSidesUuidAction::Check,
-    )
-    .await
+    if !request_local_switch_sides_uuid(&id, &uuid, crate::ipc::SwitchSidesUuidAction::Check).await
     {
         return false;
     }
@@ -4700,7 +4802,10 @@ async fn is_switch_sides_back(conn_type: ConnType, interface: &impl Interface) -
     lc.id == id && current_uuid.as_ref() == Some(&uuid)
 }
 
-#[cfg(not(all(feature = "flutter", not(any(target_os = "android", target_os = "ios")))))]
+#[cfg(not(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+)))]
 async fn is_switch_sides_back(_conn_type: ConnType, _interface: &impl Interface) -> bool {
     false
 }
@@ -4734,9 +4839,7 @@ async fn request_local_switch_sides_uuid(
             returned_id,
             returned_action,
             Some(true),
-        ))) => {
-            returned_uuid == uuid && returned_id == id && returned_action == action
-        }
+        ))) => returned_uuid == uuid && returned_id == id && returned_action == action,
         _ => false,
     }
 }
@@ -4790,9 +4893,7 @@ pub async fn handle_hash(
         if config::is_incoming_only() {
             interface.msgbox("error", "Connection Error", "Incoming only mode", "");
             let mut misc = Misc::new();
-            misc.set_close_reason(
-                "Connection not allowed in incoming-only mode".to_owned(),
-            );
+            misc.set_close_reason("Connection not allowed in incoming-only mode".to_owned());
             let mut msg = Message::new();
             msg.set_misc(misc);
             allow_err!(peer.send(&msg).await);
@@ -5106,7 +5207,12 @@ pub trait Interface: Send + Clone + 'static + Sized {
             log::info!("Restart remote device, suppress connection error: {err}");
             // Flutter treats this as a reconnect control event. The text is kept
             // for legacy UI and existing translation reuse.
-            self.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
+            self.msgbox(
+                "restarting",
+                "Restarting remote device",
+                "Connection in progress. Please wait.",
+                "",
+            );
             return;
         }
 

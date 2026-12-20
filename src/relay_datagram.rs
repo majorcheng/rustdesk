@@ -11,7 +11,10 @@
 //! datagram channel directly, so a peer that does not know this protocol simply never
 //! answers, and the caller keeps media on the reliable stream.
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::{Duration, Instant},
+};
 
 /// Bumped when the frame layout changes in a way older peers cannot skip. A peer of
 /// another version ignores the probe, so both sides stay on the reliable stream.
@@ -39,6 +42,13 @@ const MAX_CHUNKS: u16 = 256;
 /// Smallest end-to-end datagram size worth using; below this a group costs more in
 /// headers than it gains.
 pub const MIN_USABLE_MTU: usize = 900;
+
+/// Peer's server loop drains `KIND_MESSAGE` datagrams (mouse moves, heartbeats, loss feedback).
+pub const CAP_INPUT_DATAGRAM: u8 = 1 << 0;
+
+/// Bounded hold time for an out-of-order completed frame while an earlier frame's shards are still
+/// arriving. Prevents a fast small delta frame from immediately abandoning an in-flight larger one.
+pub const REORDER_WAIT: Duration = Duration::from_millis(20);
 
 /// `version, kind, frame_id, group_seq, index, count, total_len, chunk_len, chunks, len`.
 const DATA_HEADER: usize = 26;
@@ -85,10 +95,32 @@ pub fn encode_probe(mtu: usize) -> Vec<u8> {
     out
 }
 
+pub fn encode_probe_with_caps(mtu: usize, caps: u8) -> Vec<u8> {
+    let mut out = encode_probe(mtu);
+    out.push(caps);
+    out
+}
+
 pub fn encode_probe_ack(mtu: usize) -> Vec<u8> {
     let mut out = vec![VERSION, KIND_PROBE_ACK, 0, 0];
     out[2..4].copy_from_slice(&(mtu as u16).to_be_bytes());
     out
+}
+
+pub fn encode_probe_ack_with_caps(mtu: usize, caps: u8) -> Vec<u8> {
+    let mut out = encode_probe_ack(mtu);
+    out.push(caps);
+    out
+}
+
+/// Optional capability bitmask appended as byte 4 of `KIND_PROBE` / `KIND_PROBE_ACK`.
+/// Older `VERSION = 2` peers send 4-byte probes and ignore byte 4, returning `0` here.
+pub fn parse_probe_caps(buf: &[u8]) -> u8 {
+    if buf.first() == Some(&VERSION) && matches!(buf.get(1), Some(&KIND_PROBE | &KIND_PROBE_ACK)) {
+        buf.get(4).copied().unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 pub fn encode_probe_nack() -> Vec<u8> {
@@ -301,6 +333,10 @@ struct Group {
 pub struct Reassembler {
     groups: HashMap<(u64, u32), Group>,
     frames: HashMap<u64, Partial>,
+    /// Completed frames waiting briefly for an earlier frame to finish reassembly.
+    ready: BTreeMap<u64, Vec<u8>>,
+    /// When the oldest pending gap in `ready` first appeared.
+    gap_since: Option<Instant>,
     /// Highest frame id already delivered, so late shards are dropped instead of buffered.
     finished: u64,
     /// Frames rebuilt in full since a caller last read this.
@@ -330,8 +366,52 @@ pub struct Complete {
 
 impl Reassembler {
     pub fn push(&mut self, shard: Shard<'_>) -> Option<Complete> {
+        let (id, payload) = self.ingest_shard(shard)?;
+        let gap = id - self.finished - 1;
+        self.finished = id;
+        self.completed += 1;
+        // Frames older than this one can never complete now, and their shards would
+        // otherwise sit in the maps for the rest of the session.
+        self.drop_before(self.finished);
+        Some(Complete { id, gap, payload })
+    }
+
+    /// Reassemble `shard` with bounded out-of-order tolerance (`REORDER_WAIT`).
+    /// Contiguous frames are delivered with zero delay; an early-completing later frame
+    /// waits briefly so an in-flight larger predecessor is not destroyed prematurely.
+    pub fn push_reordered(&mut self, shard: Shard<'_>, now: Instant) -> Vec<Complete> {
+        let mut out = Vec::new();
+        if let Some((id, payload)) = self.ingest_shard(shard) {
+            self.ready.insert(id, payload);
+            self.completed += 1;
+            self.drain_contiguous(now, &mut out);
+        }
+        self.expire_ready(now, &mut out);
+        out
+    }
+
+    /// Flush any held out-of-order frames whose missing predecessor timed out.
+    pub fn expire_reordered(&mut self, now: Instant) -> Vec<Complete> {
+        let mut out = Vec::new();
+        self.expire_ready(now, &mut out);
+        out
+    }
+
+    /// Whether completed frames are waiting for an earlier frame to arrive.
+    pub fn has_pending_gap(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    fn ingest_shard(&mut self, shard: Shard<'_>) -> Option<(u64, Vec<u8>)> {
         self.shards += 1;
-        if shard.frame_id <= self.finished {
+        if shard.frame_id <= self.finished || self.ready.contains_key(&shard.frame_id) {
+            return None;
+        }
+        if self.frames.get(&shard.frame_id).is_some_and(|p| {
+            p.chunks
+                .get(shard.group_seq as usize)
+                .is_some_and(Option::is_some)
+        }) {
             return None;
         }
         // A frame far behind the last completed one can never be useful any more; retire
@@ -366,6 +446,48 @@ impl Reassembler {
             return None;
         };
         self.take_frame(shard, chunk)
+    }
+
+    fn drain_contiguous(&mut self, now: Instant, out: &mut Vec<Complete>) {
+        let before = self.finished;
+        while let Some(payload) = self.ready.remove(&(self.finished + 1)) {
+            self.finished += 1;
+            out.push(Complete {
+                id: self.finished,
+                gap: 0,
+                payload,
+            });
+        }
+        if self.finished > before {
+            self.drop_before(self.finished);
+            self.gap_since = (!self.ready.is_empty()).then_some(now);
+        } else if !self.ready.is_empty() {
+            self.gap_since.get_or_insert(now);
+        }
+    }
+
+    fn expire_ready(&mut self, now: Instant, out: &mut Vec<Complete>) {
+        while let Some(&first_id) = self.ready.keys().next() {
+            let timed_out = self
+                .gap_since
+                .map_or(false, |t| now.saturating_duration_since(t) >= REORDER_WAIT);
+            let window_exceeded = first_id.saturating_sub(self.finished) > MAX_FRAME_WINDOW;
+            if !timed_out && !window_exceeded {
+                break;
+            }
+            let Some(payload) = self.ready.remove(&first_id) else {
+                break;
+            };
+            let gap = first_id - self.finished - 1;
+            self.finished = first_id;
+            self.drop_before(self.finished);
+            out.push(Complete {
+                id: first_id,
+                gap,
+                payload,
+            });
+            self.drain_contiguous(now, out);
+        }
     }
 
     fn abandon(&mut self, frame_id: u64) {
@@ -404,7 +526,7 @@ impl Reassembler {
         Some(out)
     }
 
-    fn take_frame(&mut self, shard: Shard<'_>, chunk: Vec<u8>) -> Option<Complete> {
+    fn take_frame(&mut self, shard: Shard<'_>, chunk: Vec<u8>) -> Option<(u64, Vec<u8>)> {
         let partial = self
             .frames
             .entry(shard.frame_id)
@@ -423,6 +545,7 @@ impl Reassembler {
             return None;
         }
         let mut partial = self.frames.remove(&shard.frame_id)?;
+        self.groups.retain(|(id, _), _| *id != shard.frame_id);
         let mut payload = Vec::with_capacity(partial.total_len);
         for chunk in partial.chunks.drain(..).flatten() {
             payload.extend_from_slice(&chunk);
@@ -430,17 +553,7 @@ impl Reassembler {
         if payload.len() != partial.total_len {
             return None;
         }
-        let gap = shard.frame_id - self.finished - 1;
-        self.finished = shard.frame_id;
-        self.completed += 1;
-        // Frames older than this one can never complete now, and their shards would
-        // otherwise sit in the maps for the rest of the session.
-        self.drop_before(self.finished);
-        Some(Complete {
-            id: shard.frame_id,
-            gap,
-            payload,
-        })
+        Some((shard.frame_id, payload))
     }
 
     fn drop_before(&mut self, finished: u64) {
@@ -771,5 +884,78 @@ mod tests {
         for shard in parsed(&bufs) {
             assert!(r.push(shard).is_none());
         }
+    }
+
+    #[test]
+    fn probe_caps_backward_compatible() {
+        let legacy_probe = encode_probe(1200);
+        assert_eq!(parse(&legacy_probe), Some(Frame::Probe { mtu: 1200 }));
+        assert_eq!(parse_probe_caps(&legacy_probe), 0);
+
+        let caps_probe = encode_probe_with_caps(1200, CAP_INPUT_DATAGRAM);
+        assert_eq!(parse(&caps_probe), Some(Frame::Probe { mtu: 1200 }));
+        assert_eq!(parse_probe_caps(&caps_probe), CAP_INPUT_DATAGRAM);
+
+        let caps_ack = encode_probe_ack_with_caps(1300, CAP_INPUT_DATAGRAM);
+        assert_eq!(parse(&caps_ack), Some(Frame::ProbeAck { mtu: 1300 }));
+        assert_eq!(parse_probe_caps(&caps_ack), CAP_INPUT_DATAGRAM);
+    }
+
+    #[test]
+    fn reorder_window_recovers_small_frame_arriving_before_large_frame() {
+        let large = payload_of(group_capacity(MTU) + 512);
+        let small = payload_of(300);
+        let t0 = Instant::now();
+        let mut r = Reassembler::default();
+
+        // Small frame 2 completes before large frame 1 finishes arriving.
+        for shard in parsed(&shard_payload(2, &small, MTU)) {
+            assert!(r.push_reordered(shard, t0).is_empty());
+        }
+        assert!(r.has_pending_gap());
+        assert_eq!(r.abandoned, 0);
+
+        // Large frame 1 finishes 6 ms later: both frames deliver in order with zero gap.
+        let mut out = Vec::new();
+        for shard in parsed(&shard_payload(1, &large, MTU)) {
+            out.extend(r.push_reordered(shard, t0 + Duration::from_millis(6)));
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].id, out[0].gap), (1, 0));
+        assert_eq!(out[0].payload, large);
+        assert_eq!((out[1].id, out[1].gap), (2, 0));
+        assert_eq!(out[1].payload, small);
+        assert!(!r.has_pending_gap());
+        assert_eq!(r.abandoned, 0);
+    }
+
+    #[test]
+    fn reorder_window_expires_true_loss_after_20ms() {
+        let payload = payload_of(5_800);
+        let t0 = Instant::now();
+        let mut r = Reassembler::default();
+
+        // Frame 1 loses 3 shards (beyond 2-parity budget), so it cannot recover.
+        for shard in parsed(&shard_payload(1, &payload, MTU))
+            .into_iter()
+            .filter(|s| ![0, 1, 6].contains(&s.index))
+        {
+            assert!(r.push_reordered(shard, t0).is_empty());
+        }
+        // Frame 2 completes at t0 and is held during REORDER_WAIT.
+        for shard in parsed(&shard_payload(2, &payload, MTU)) {
+            assert!(r.push_reordered(shard, t0).is_empty());
+        }
+        assert!(r
+            .expire_reordered(t0 + Duration::from_millis(10))
+            .is_empty());
+
+        // At 20 ms, frame 1 is retired as abandoned and frame 2 releases with gap == 1.
+        let out = r.expire_reordered(t0 + REORDER_WAIT);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].id, out[0].gap), (2, 1));
+        assert_eq!(out[0].payload, payload);
+        assert!(!r.has_pending_gap());
+        assert_eq!(r.abandoned, 1);
     }
 }

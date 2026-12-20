@@ -26,7 +26,8 @@ use base::message_proto::{
     feature = "hwcodec",
     feature = "mediacodec",
     feature = "vram",
-    target_os = "windows"
+    target_os = "windows",
+    target_os = "macos"
 ))]
 use hbb_common::config::option2bool;
 use hbb_common::{
@@ -55,6 +56,8 @@ pub enum EncoderCfg {
     HWRAM(HwRamEncoderConfig),
     #[cfg(feature = "vram")]
     VRAM(VRamEncoderConfig),
+    #[cfg(target_os = "macos")]
+    VT(crate::quartz::vt_encoder::VtEncoderConfig),
 }
 
 pub trait EncoderApi {
@@ -68,6 +71,10 @@ pub trait EncoderApi {
 
     #[cfg(feature = "vram")]
     fn input_texture(&self) -> bool;
+
+    fn use_iosurface(&self) -> bool {
+        false
+    }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
 
@@ -171,6 +178,21 @@ impl Encoder {
                     Err(e)
                 }
             },
+            #[cfg(target_os = "macos")]
+            EncoderCfg::VT(ref vt_cfg) => {
+                let codec = vt_cfg.codec;
+                match crate::quartz::vt_encoder::VtEncoder::new(config, i444) {
+                    Ok(vt) => Ok(Encoder {
+                        codec: Box::new(vt),
+                    }),
+                    Err(e) => {
+                        log::error!("new macOS VT encoder failed: {e:?}, falling back");
+                        crate::quartz::vt_encoder::VtEncoder::disable_codec(codec);
+                        *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                        Err(e)
+                    }
+                }
+            }
         }
     }
 
@@ -234,6 +256,21 @@ impl Encoder {
             if _all_support_h265_decoding {
                 h265hw_encoding =
                     HwRamEncoder::try_get(CodecFormat::H265).map_or(None, |c| Some(c.name));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if enable_hwcodec_option() {
+            if _all_support_h264_decoding
+                && h264hw_encoding.is_none()
+                && crate::quartz::vt_encoder::VtEncoder::is_available(CodecFormat::H264)
+            {
+                h264hw_encoding = Some("vt_h264".to_owned());
+            }
+            if _all_support_h265_decoding
+                && h265hw_encoding.is_none()
+                && crate::quartz::vt_encoder::VtEncoder::is_available(CodecFormat::H265)
+            {
+                h265hw_encoding = Some("vt_hevc".to_owned());
             }
         }
         let h264_useable =
@@ -357,6 +394,11 @@ impl Encoder {
             encoding.h264 |= VRamEncoder::available(CodecFormat::H264).len() > 0;
             encoding.h265 |= VRamEncoder::available(CodecFormat::H265).len() > 0;
         }
+        #[cfg(target_os = "macos")]
+        if enable_hwcodec_option() {
+            encoding.h264 |= crate::quartz::vt_encoder::VtEncoder::is_available(CodecFormat::H264);
+            encoding.h265 |= crate::quartz::vt_encoder::VtEncoder::is_available(CodecFormat::H265);
+        }
         encoding
     }
 
@@ -398,6 +440,8 @@ impl Encoder {
                     return;
                 }
             },
+            #[cfg(target_os = "macos")]
+            EncoderCfg::VT(vt) => vt.codec,
         };
         let current = ENCODE_CODEC_FORMAT.lock().unwrap().clone();
         if current != format {
@@ -421,6 +465,8 @@ impl Encoder {
             EncoderCfg::HWRAM(_) => false,
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(_) => false,
+            #[cfg(target_os = "macos")]
+            EncoderCfg::VT(_) => false,
         };
         prefer_i444 && i444_useable && !decodings.is_empty()
     }
@@ -638,28 +684,42 @@ impl Decoder {
         &mut self,
         frame: &video_frame::Union,
         rgb: &mut ImageRgb,
+        texture: &mut ImageTexture,
+        pixelbuffer: &mut bool,
+        chroma: &mut Option<Chroma>,
+    ) -> ResultType<bool> {
+        self.decode_video_frame(frame, rgb, texture, pixelbuffer, chroma, true)
+    }
+
+    // Decodes a video frame, optionally skipping CPU YUV->RGB conversion on intermediate
+    // catch-up frames that will not be presented to the UI.
+    pub fn decode_video_frame(
+        &mut self,
+        frame: &video_frame::Union,
+        rgb: &mut ImageRgb,
         _texture: &mut ImageTexture,
         _pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
+        convert_rgb: bool,
     ) -> ResultType<bool> {
         match frame {
             video_frame::Union::Vp8s(vp8s) => {
                 if let Some(vp8) = &mut self.vp8 {
-                    Decoder::handle_vpxs_video_frame(vp8, vp8s, rgb, chroma)
+                    Decoder::handle_vpxs_video_frame(vp8, vp8s, rgb, chroma, convert_rgb)
                 } else {
                     bail!("vp8 decoder not available");
                 }
             }
             video_frame::Union::Vp9s(vp9s) => {
                 if let Some(vp9) = &mut self.vp9 {
-                    Decoder::handle_vpxs_video_frame(vp9, vp9s, rgb, chroma)
+                    Decoder::handle_vpxs_video_frame(vp9, vp9s, rgb, chroma, convert_rgb)
                 } else {
                     bail!("vp9 decoder not available");
                 }
             }
             video_frame::Union::Av1s(av1s) => {
                 if let Some(av1) = &mut self.av1 {
-                    Decoder::handle_av1s_video_frame(av1, av1s, rgb, chroma)
+                    Decoder::handle_av1s_video_frame(av1, av1s, rgb, chroma, convert_rgb)
                 } else {
                     bail!("av1 decoder not available");
                 }
@@ -674,7 +734,13 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h264_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420);
+                    return Decoder::handle_hwram_video_frame(
+                        decoder,
+                        h264s,
+                        rgb,
+                        &mut self.i420,
+                        convert_rgb,
+                    );
                 }
                 Err(anyhow!("don't support h264!"))
             }
@@ -688,7 +754,13 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h265_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420);
+                    return Decoder::handle_hwram_video_frame(
+                        decoder,
+                        h265s,
+                        rgb,
+                        &mut self.i420,
+                        convert_rgb,
+                    );
                 }
                 Err(anyhow!("don't support h265!"))
             }
@@ -720,6 +792,7 @@ impl Decoder {
         vpxs: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         chroma: &mut Option<Chroma>,
+        convert_rgb: bool,
     ) -> ResultType<bool> {
         let mut last_frame = vpxcodec::Image::new();
         for vpx in vpxs.frames.iter() {
@@ -736,7 +809,9 @@ impl Decoder {
             Ok(false)
         } else {
             *chroma = Some(last_frame.chroma());
-            last_frame.to(rgb);
+            if convert_rgb {
+                last_frame.to(rgb);
+            }
             Ok(true)
         }
     }
@@ -747,6 +822,7 @@ impl Decoder {
         av1s: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         chroma: &mut Option<Chroma>,
+        convert_rgb: bool,
     ) -> ResultType<bool> {
         let mut last_frame = aom::Image::new();
         for av1 in av1s.frames.iter() {
@@ -763,7 +839,9 @@ impl Decoder {
             Ok(false)
         } else {
             *chroma = Some(last_frame.chroma());
-            last_frame.to(rgb);
+            if convert_rgb {
+                last_frame.to(rgb);
+            }
             Ok(true)
         }
     }
@@ -775,12 +853,13 @@ impl Decoder {
         frames: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         i420: &mut Vec<u8>,
+        convert_rgb: bool,
     ) -> ResultType<bool> {
         let mut ret = false;
         for h264 in frames.frames.iter() {
             // Each image overwrites `rgb`, so converting all but the newest is wasted work.
             if let Some(image) = decoder.decode(&h264.data)?.last() {
-                if image.to_fmt(rgb, i420).is_ok() {
+                if !convert_rgb || image.to_fmt(rgb, i420).is_ok() {
                     ret = true;
                 }
             }
@@ -853,7 +932,7 @@ impl Decoder {
     }
 }
 
-#[cfg(any(feature = "hwcodec", feature = "mediacodec"))]
+#[cfg(any(feature = "hwcodec", feature = "mediacodec", target_os = "macos"))]
 pub fn enable_hwcodec_option() -> bool {
     use base::config::keys::OPTION_ENABLE_HWCODEC;
 

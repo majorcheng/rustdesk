@@ -9,6 +9,9 @@ mod config;
 mod display;
 pub mod ffi;
 mod frame;
+pub mod vt_annexb;
+pub mod vt_encoder;
+pub mod vt_ffi;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

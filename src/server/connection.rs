@@ -284,20 +284,33 @@ async fn send_video_frame(
     media: &Option<Arc<crate::relay_media::MediaPath>>,
     stream: &mut Stream,
     value: &Message,
+    video_seqs: &mut HashMap<i32, u64>,
 ) -> ResultType<()> {
+    let mut stamped;
+    let out = if let Some(message::Union::VideoFrame(vf)) = &value.union {
+        let seq = video_seqs.entry(vf.display).or_insert(0);
+        *seq += 1;
+        stamped = value.clone();
+        if let Some(message::Union::VideoFrame(vf_mut)) = &mut stamped.union {
+            vf_mut.seq = *seq;
+        }
+        &stamped
+    } else {
+        value
+    };
     if let Some(media) = media {
         // A key frame is split into many more shards than a delta frame, so a single lost shard
         // drops the whole frame and the peer then discards delta frames until it asks again.
         // Send it where QUIC retransmits it, even though that costs a round trip.
-        if media.mtu().is_some() && !is_key_frame(value) {
-            if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(value) {
+        if media.mtu().is_some() && !is_key_frame(out) {
+            if let Ok(bytes) = hbb_common::protobuf::Message::write_to_bytes(out) {
                 if media.send_frame(&bytes).is_ok() {
                     return Ok(());
                 }
             }
         }
     }
-    stream.send(value).await
+    stream.send(out).await
 }
 
 #[derive(Clone, Default)]
@@ -510,6 +523,7 @@ pub struct Connection<'a> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     start_cm_ipc_para: Option<StartCmIpcPara>,
     auto_disconnect_timer: Option<(Instant, u64)>,
+    last_mouse_seq: u32,
     authed_conn_id: Option<self::raii::AuthedConnID>,
     file_remove_log_control: FileRemoveLogControl,
     last_supported_encoding: Option<SupportedEncoding>,
@@ -676,6 +690,18 @@ impl Connection<'_> {
         let (tx_input, _rx_input) = std_mpsc::channel();
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+        let mut video_seqs: HashMap<i32, u64> = HashMap::new();
+        let mut _datagram_tx_holder = None;
+        let (_rx_media_unused, mut rx_message, _media_keepalive) =
+            match crate::relay_media::take_incoming(stream.local_addr()) {
+                Some((rx_media, rx_msg, path)) => (rx_media, rx_msg, Some(path)),
+                None => {
+                    let (tx_m, rx_m) = mpsc::channel(1);
+                    let (tx_msg, rx_msg) = mpsc::channel(1);
+                    _datagram_tx_holder = Some((tx_m, tx_msg));
+                    (rx_m, rx_msg, None)
+                }
+            };
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;
@@ -777,6 +803,7 @@ impl Connection<'_> {
                 tx_from_cm,
             }),
             auto_disconnect_timer: None,
+            last_mouse_seq: 0,
             authed_conn_id: None,
             file_remove_log_control: FileRemoveLogControl::new(id),
             last_supported_encoding: None,
@@ -1179,6 +1206,13 @@ impl Connection<'_> {
                         _ => {}
                     }
                 },
+                Some(first_bytes) = rx_message.recv() => {
+                    last_recv_time = Instant::now();
+                    conn.session_last_recv_time
+                        .as_mut()
+                        .map(|t| *t.lock().unwrap() = Instant::now());
+                    conn.handle_datagram_messages(first_bytes, &mut rx_message);
+                },
                 res = async {
                     loop {
                         match conn.bulk_events.as_mut() {
@@ -1274,7 +1308,7 @@ impl Connection<'_> {
                 Some((instant, value)) = rx_video.recv() => {
                     // Release the next frame only once the transport has taken this one, so it is
                     // captured fresh instead of waiting in `tx_video` behind a slow send.
-                    let res = send_video_frame(&conn.inner.quic, &mut conn.stream, &value).await;
+                    let res = send_video_frame(&conn.inner.quic, &mut conn.stream, &value, &mut video_seqs).await;
                     if res.is_ok() {
                         if let Some(loss) = conn.inner.quic.as_ref().and_then(|media| media.take_loss_sample()) {
                             video_service::VIDEO_QOS.lock().unwrap().user_media_loss(id, loss);
@@ -2397,6 +2431,7 @@ impl Connection<'_> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
             request_key_frame: true,
+            input_heartbeat: true,
             ..Default::default()
         })
         .into();
@@ -3542,45 +3577,12 @@ impl Connection<'_> {
                     if self.is_authed_view_camera_conn() {
                         return true;
                     }
-                    #[cfg(target_os = "android")]
-                    if !self.peer_keyboard_enabled() {
-                        self.update_auto_disconnect_timer();
-                        return true;
-                    }
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    if let Err(e) = call_main_service_pointer_input("mouse", me.mask, me.x, me.y) {
-                        log::debug!("call_main_service_pointer_input fail:{}", e);
+                    if me.seq != 0 {
+                        self.last_mouse_seq = me.seq;
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if self.peer_keyboard_enabled() {
-                        if is_left_up(&me) {
-                            CLICK_TIME.store(get_time(), Ordering::SeqCst);
-                        } else {
-                            MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
-                        }
-                        #[cfg(target_os = "macos")]
-                        self.retina.on_mouse_event(&mut me, self.display_idx);
-                        self.input_mouse(
-                            me,
-                            self.inner.id(),
-                            self.lr.my_name.clone(),
-                            self.peer_argb,
-                            true,
-                            self.show_my_cursor,
-                        );
-                    } else if self.show_my_cursor {
-                        #[cfg(target_os = "macos")]
-                        self.retina.on_mouse_event(&mut me, self.display_idx);
-                        self.input_mouse(
-                            me,
-                            self.inner.id(),
-                            self.lr.my_name.clone(),
-                            self.peer_argb,
-                            false,
-                            true,
-                        );
-                    }
-                    self.update_auto_disconnect_timer();
+                    input_service::note_heartbeat_mouse(self.inner.id(), &me);
+                    self.dispatch_mouse_event(me);
                 }
                 Some(message::Union::PointerDeviceEvent(pde)) => {
                     if self.is_authed_view_camera_conn() {
@@ -3694,6 +3696,7 @@ impl Connection<'_> {
                     if self.peer_keyboard_enabled() {
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+                        input_service::note_heartbeat_key(self.inner.id(), me.down, me.press);
 
                         let key = match me.mode.enum_value() {
                             Ok(KeyboardMode::Map) => {
@@ -4304,6 +4307,20 @@ impl Connection<'_> {
                     Some(misc::Union::RequestKeyFrame(display)) => {
                         if self.should_handle_render_broadcast_message() {
                             self.request_key_frame(display as usize);
+                        }
+                    }
+                    Some(misc::Union::InputHeartbeat(_mask)) => {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if self.peer_keyboard_enabled() && !self.is_authed_view_camera_conn() {
+                            input_service::note_input_heartbeat(self.inner.id(), _mask);
+                        }
+                    }
+                    Some(misc::Union::VideoFrameLoss(lost)) => {
+                        if lost > 0 {
+                            video_service::VIDEO_QOS
+                                .lock()
+                                .unwrap()
+                                .user_frame_loss(self.inner.id(), lost);
                         }
                     }
                     Some(misc::Union::VideoReceived(_)) => {
@@ -4976,6 +4993,108 @@ impl Connection<'_> {
                 super::service::SERVICE_OPTION_VALUE_TRUE,
             );
         });
+    }
+
+    fn dispatch_mouse_event(&mut self, #[allow(unused_mut)] mut me: MouseEvent) {
+        #[cfg(target_os = "android")]
+        if !self.peer_keyboard_enabled() {
+            self.update_auto_disconnect_timer();
+            return;
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Err(e) = call_main_service_pointer_input("mouse", me.mask, me.x, me.y) {
+            log::debug!("call_main_service_pointer_input fail:{}", e);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.peer_keyboard_enabled() {
+            if is_left_up(&me) {
+                CLICK_TIME.store(get_time(), Ordering::SeqCst);
+            } else {
+                MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+            }
+            #[cfg(target_os = "macos")]
+            self.retina.on_mouse_event(&mut me, self.display_idx);
+            self.input_mouse(
+                me,
+                self.inner.id(),
+                self.lr.my_name.clone(),
+                self.peer_argb,
+                true,
+                self.show_my_cursor,
+            );
+        } else if self.show_my_cursor {
+            #[cfg(target_os = "macos")]
+            self.retina.on_mouse_event(&mut me, self.display_idx);
+            self.input_mouse(
+                me,
+                self.inner.id(),
+                self.lr.my_name.clone(),
+                self.peer_argb,
+                false,
+                true,
+            );
+        }
+        self.update_auto_disconnect_timer();
+    }
+
+    fn handle_datagram_messages(
+        &mut self,
+        first_bytes: Vec<u8>,
+        rx_message: &mut mpsc::Receiver<Vec<u8>>,
+    ) {
+        let mut latest_move: Option<MouseEvent> = None;
+        let mut pending = Some(first_bytes);
+        while let Some(bytes) = pending {
+            if self.authorized
+                && self.port_forward_socket.is_none()
+                && !self.is_authed_view_camera_conn()
+            {
+                if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                    match msg.union {
+                        Some(message::Union::MouseEvent(me))
+                            if me.mask & crate::input::MOUSE_TYPE_MASK
+                                == crate::input::MOUSE_TYPE_MOVE =>
+                        {
+                            let replace = match latest_move.as_ref() {
+                                None => true,
+                                Some(prev) => me.seq == 0 || me.seq > prev.seq,
+                            };
+                            if replace {
+                                latest_move = Some(me);
+                            }
+                        }
+                        Some(message::Union::Misc(misc)) => match misc.union {
+                            Some(misc::Union::InputHeartbeat(_mask)) => {
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                if self.peer_keyboard_enabled() {
+                                    input_service::note_input_heartbeat(self.inner.id(), _mask);
+                                }
+                            }
+                            Some(misc::Union::VideoFrameLoss(lost)) if lost > 0 => {
+                                video_service::VIDEO_QOS
+                                    .lock()
+                                    .unwrap()
+                                    .user_frame_loss(self.inner.id(), lost);
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            pending = rx_message.try_recv().ok();
+        }
+        if let Some(me) = latest_move {
+            if me.seq != 0 && me.seq <= self.last_mouse_seq {
+                return;
+            }
+            if me.seq != 0 {
+                self.last_mouse_seq = me.seq;
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            input_service::note_heartbeat_mouse(self.inner.id(), &me);
+            self.dispatch_mouse_event(me);
+        }
     }
 
     fn request_key_frame(&self, display: usize) {
@@ -7159,10 +7278,21 @@ fn start_wakelock_thread() -> std::sync::mpsc::Sender<(usize, usize)> {
     let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
     std::thread::spawn(move || {
         let mut wakelock: Option<WakeLock> = None;
+        #[cfg(target_os = "macos")]
+        let mut latency_activity: Option<crate::platform::macos::LatencyCriticalActivity> = None;
         let mut last_display = false;
         loop {
             match rx.recv() {
                 Ok((conn_count, remote_count)) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if remote_count > 0 && latency_activity.is_none() {
+                            latency_activity =
+                                crate::platform::macos::LatencyCriticalActivity::new();
+                        } else if remote_count == 0 && latency_activity.is_some() {
+                            latency_activity = None;
+                        }
+                    }
                     let keep_awake = config::Config::get_bool_option(
                         keys::OPTION_KEEP_AWAKE_DURING_INCOMING_SESSIONS,
                     );
@@ -7560,7 +7690,10 @@ mod raii {
             }
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            clear_relative_mouse_active(self.0);
+            {
+                clear_relative_mouse_active(self.0);
+                input_service::clear_input_heartbeat(self.0);
+            }
             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
             let remote_count = AUTHED_CONNS
                 .lock()

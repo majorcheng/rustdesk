@@ -44,6 +44,7 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
         (CodecFormat::H265, Qsv) => (150, 30, 30, 30), // Original: (150, 30, 30, 30)
         (CodecFormat::H265, Amf) => (200, 200, 200, 120), // Original: (580, 200, 200, 120)
         // The capture loop already repeats ten frames to drain VideoToolbox latency.
+        (CodecFormat::H264, VideoToolbox) => (90, 90, 50, 90),
         (CodecFormat::H265, VideoToolbox) => (90, 90, 50, 90), // Original: (230, 90, 50, 90)
         (CodecFormat::H264, MediaCodec) => (50, 20, 20, 10),
         (CodecFormat::H265, MediaCodec) => (90, 20, 20, 20),
@@ -87,6 +88,8 @@ pub(super) struct StaticRefresh<'a> {
     source_ready: bool,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
+    #[cfg(target_os = "macos")]
+    has_iosurface: bool,
 }
 
 impl<'a> StaticRefresh<'a> {
@@ -119,6 +122,8 @@ impl<'a> StaticRefresh<'a> {
                 scrap::vram::Driver::AMF => HardwareBackend::Amf,
                 _ => HardwareBackend::Other,
             },
+            #[cfg(target_os = "macos")]
+            EncoderCfg::VT(_) => HardwareBackend::VideoToolbox,
             _ => HardwareBackend::Other,
         };
         Self {
@@ -140,6 +145,8 @@ impl<'a> StaticRefresh<'a> {
             source_ready: false,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
+            #[cfg(target_os = "macos")]
+            has_iosurface: false,
         }
     }
 
@@ -152,6 +159,11 @@ impl<'a> StaticRefresh<'a> {
         {
             self.has_texture =
                 matches!(_frame, EncodeInput::Texture((texture, 0)) if !texture.is_null());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.has_iosurface =
+                matches!(_frame, EncodeInput::Iosurface(surface) if !surface.is_null());
         }
     }
 
@@ -228,6 +240,8 @@ impl<'a> StaticRefresh<'a> {
         };
         #[cfg(all(windows, feature = "vram"))]
         let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
+        #[cfg(target_os = "macos")]
+        let frame = frame.or_else(|| self.has_iosurface.then_some(EncodeInput::Repeat));
         if let Some(frame) = frame {
             self.sp.snapshot(|sps| {
                 if sps.has_subscribes() {

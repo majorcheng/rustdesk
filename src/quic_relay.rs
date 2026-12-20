@@ -91,6 +91,10 @@ const CONNECTION_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 /// Inbound datagram buffer for the media path (QUIC DATAGRAM is not retransmitted).
 const DATAGRAM_RECV_BUFFER: usize = 1024 * 1024;
 
+/// Kernel UDP socket buffer ladder. Windows Winsock defaults to 64 KB, which drops
+/// 2K/4K frame bursts before quinn or FEC sees them; stepping down handles tighter OS caps.
+const UDP_BUFFER_TARGETS: [i32; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
+
 /// Grace period for stream data already written when the transport is dropped.
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
@@ -396,6 +400,114 @@ impl tokio::io::AsyncWrite for QuicIo {
 /// identifies the relay.
 const SNI: &str = "rustdesk-relay";
 
+#[cfg(unix)]
+fn set_udp_buffer_opt(
+    socket: &std::net::UdpSocket,
+    optname: hbb_common::libc::c_int,
+) -> Option<usize> {
+    use hbb_common::libc::{c_int, c_void, getsockopt, setsockopt, socklen_t, SOL_SOCKET};
+    use std::os::unix::io::AsRawFd;
+
+    let fd = socket.as_raw_fd();
+    for &target in &UDP_BUFFER_TARGETS {
+        let val = target as c_int;
+        let rc = unsafe {
+            setsockopt(
+                fd,
+                SOL_SOCKET,
+                optname,
+                &val as *const c_int as *const c_void,
+                std::mem::size_of::<c_int>() as socklen_t,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+    }
+    let mut actual: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>() as socklen_t;
+    let rc = unsafe {
+        getsockopt(
+            fd,
+            SOL_SOCKET,
+            optname,
+            &mut actual as *mut c_int as *mut c_void,
+            &mut len,
+        )
+    };
+    (rc == 0 && actual > 0).then_some(actual as usize)
+}
+
+#[cfg(windows)]
+fn set_udp_buffer_opt(socket: &std::net::UdpSocket, optname: i32) -> Option<usize> {
+    use std::os::windows::io::AsRawSocket;
+
+    const SOL_SOCKET: i32 = 0xffff;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn getsockopt(s: usize, level: i32, optname: i32, optval: *mut u8, optlen: *mut i32)
+            -> i32;
+    }
+
+    let raw = socket.as_raw_socket() as usize;
+    for &target in &UDP_BUFFER_TARGETS {
+        let rc = unsafe {
+            setsockopt(
+                raw,
+                SOL_SOCKET,
+                optname,
+                &target as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+    }
+    let mut actual: i32 = 0;
+    let mut len = std::mem::size_of::<i32>() as i32;
+    let rc = unsafe {
+        getsockopt(
+            raw,
+            SOL_SOCKET,
+            optname,
+            &mut actual as *mut i32 as *mut u8,
+            &mut len,
+        )
+    };
+    (rc == 0 && actual > 0).then_some(actual as usize)
+}
+
+fn configure_udp_buffers(socket: &std::net::UdpSocket) -> (Option<usize>, Option<usize>) {
+    #[cfg(unix)]
+    let (recv, send) = (
+        set_udp_buffer_opt(socket, hbb_common::libc::SO_RCVBUF),
+        set_udp_buffer_opt(socket, hbb_common::libc::SO_SNDBUF),
+    );
+    #[cfg(windows)]
+    let (recv, send) = (
+        set_udp_buffer_opt(socket, 0x1002),
+        set_udp_buffer_opt(socket, 0x1001),
+    );
+    #[cfg(not(any(unix, windows)))]
+    let (recv, send) = (None, None);
+    log::debug!(
+        "QUIC relay UDP socket buffers: rcvbuf={:?}, sndbuf={:?}",
+        recv,
+        send
+    );
+    (recv, send)
+}
+
+fn bind_quic_endpoint(bind: SocketAddr) -> io::Result<quinn::Endpoint> {
+    let socket = std::net::UdpSocket::bind(bind)?;
+    configure_udp_buffers(&socket);
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no async runtime found"))?;
+    quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)
+}
+
 /// Connect to the relay over QUIC and return the session stream plus its datagram channel.
 pub async fn connect(
     addr: SocketAddr,
@@ -408,7 +520,7 @@ pub async fn connect(
         SocketAddr::from(([0u8; 4], 0))
     };
     let config = client_config(pin)?;
-    let endpoint = quinn::Endpoint::client(bind)?;
+    let endpoint = bind_quic_endpoint(bind)?;
     let (connection, send, recv) = tokio::time::timeout(timeout, async {
         let connecting = endpoint.connect_with(config, addr, SNI)?;
         let connection = connecting.await?;
@@ -542,5 +654,21 @@ mod tests {
         assert!(parse_pin(&format!("{}", STANDARD.encode([7u8; 32]))).is_err());
         // 31 bytes is not a SHA-256 digest.
         assert!(parse_pin(&format!("sha256:{}", STANDARD.encode([7u8; 31]))).is_err());
+    }
+
+    #[test]
+    fn udp_socket_buffers_are_enlarged() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (recv, send) = super::configure_udp_buffers(&socket);
+        assert!(
+            recv.unwrap_or(0) >= 1024 * 1024,
+            "expected >= 1 MiB SO_RCVBUF, got {:?}",
+            recv
+        );
+        assert!(
+            send.unwrap_or(0) >= 1024 * 1024,
+            "expected >= 1 MiB SO_SNDBUF, got {:?}",
+            send
+        );
     }
 }

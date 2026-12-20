@@ -65,7 +65,12 @@ const HISTORY_DELAY_LEN: usize = 2;
 const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
-const LOSS_THRESHOLD: f32 = 0.03; // path loss above which the bitrate is cut
+const LOSS_HOLD_THRESHOLD: f32 = 0.01; // 1%-6% raw loss absorbed by 16+2 RS FEC holds ratio steady
+const LOSS_THRESHOLD: f32 = 0.06; // raw path loss above which bitrate is cut
+const BROKEN_CEILING_FACTOR: f32 = 0.90; // hold recovered ratio at 90% of last broken ceiling
+const BROKEN_COOLDOWN_SECS: u64 = 10; // post-cut stabilization hold-off before climbing again
+const BROKEN_PROBE_SECS: u64 = 60; // clean window before probing past broken ceiling or lifting FPS
+const RECENT_CLIMB_WINDOW_SECS: u64 = 15; // cut within this window of a climb identifies a capacity ceiling
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
 
 #[derive(Default, Debug, Clone)]
@@ -85,6 +90,8 @@ struct UserDelay {
     stall_reference_fps: Option<u32>,   // fps when the outstanding probe passed two seconds
     startup_good_samples: u8,           // u8::MAX permanently ends startup acceleration
     loss: f32,                          // share of packets the path lost, from the transport
+    unrecovered_frames: u32,            // post-FEC unrecovered frames reported by receiver
+    last_congestion_at: Option<Instant>,
 }
 
 impl UserDelay {
@@ -217,11 +224,22 @@ impl UserDelay {
         }
     }
 
+    // Raw packet loss in [1%, 6%) with zero unrecovered frames is inside 16+2 RS FEC recovery range:
+    // keep the ratio steady instead of cutting unnecessarily or climbing into a cliff.
+    fn in_fec_hold_band(&self) -> bool {
+        self.loss >= LOSS_HOLD_THRESHOLD
+            && self.loss < LOSS_THRESHOLD
+            && self.unrecovered_frames == 0
+    }
+
     // Bitrate is cut on confirmation only: two bad replies in a row, or a probe still
     // outstanding at the second tick past two seconds.  One slow reply or one short
     // stall is jitter, and a static screen would never earn the cut back.
     fn needs_bitrate_reduction(&self) -> bool {
-        self.consecutive_bad_samples >= 2 || self.stall_ticks >= 2 || self.loss >= LOSS_THRESHOLD
+        self.consecutive_bad_samples >= 2
+            || self.stall_ticks >= 2
+            || self.loss >= LOSS_THRESHOLD
+            || self.unrecovered_frames > 0
     }
 
     // The bitrate step this viewer's own evidence calls for, None when it calls for
@@ -233,6 +251,15 @@ impl UserDelay {
         }
         let excess = self.avg_delay();
         let confirmed = self.consecutive_bad_samples >= 3;
+        if self.unrecovered_frames > 0 {
+            return Some(
+                if self.unrecovered_frames >= 4 || self.loss >= LOSS_THRESHOLD {
+                    0.75
+                } else {
+                    0.88
+                },
+            );
+        }
         if self.loss >= LOSS_THRESHOLD {
             // Loss says the path cannot carry what is sent, whatever the queue delay shows.
             return Some(if self.loss >= 2.0 * LOSS_THRESHOLD {
@@ -306,6 +333,9 @@ pub struct VideoQoS {
     displays: HashMap<String, DisplayData>,
     bitrate_store: u32,
     adjust_ratio_instant: Instant,
+    last_climb_at: Option<Instant>,
+    broken_ratio: Option<f32>,
+    broken_at: Option<Instant>,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
     #[cfg(test)]
@@ -321,6 +351,9 @@ impl Default for VideoQoS {
             displays: Default::default(),
             bitrate_store: 0,
             adjust_ratio_instant: Instant::now(),
+            last_climb_at: None,
+            broken_ratio: None,
+            broken_at: None,
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
             #[cfg(test)]
@@ -462,6 +495,9 @@ impl VideoQoS {
             user.quality = quality;
             // update ratio directly
             self.ratio = self.latest_quality().ratio();
+            self.last_climb_at = None;
+            self.broken_ratio = None;
+            self.broken_at = None;
         }
     }
 
@@ -489,6 +525,7 @@ impl VideoQoS {
         // Calculate minimum acceptable delay-fps product
         let dividend_ms = DELAY_THRESHOLD_150MS * min_fps;
 
+        let now = self.now();
         let mut adjust_ratio = false;
         let mut reduce_bitrate = false;
         if let Some(user) = self.users.get_mut(&id) {
@@ -578,6 +615,9 @@ impl VideoQoS {
                 && user.delay.needs_bitrate_reduction()
                 && user.delay.replies_after_bitrate_reduction.is_none();
             fps = fps.clamp(MIN_FPS, user_cap);
+            if fps < current_fps {
+                user.delay.last_congestion_at = Some(now);
+            }
             // first network delay message
             adjust_ratio = user.delay.fps.is_none();
             user.delay.fps = Some(fps);
@@ -625,13 +665,32 @@ impl VideoQoS {
         user.delay.loss = loss;
     }
 
+    pub fn user_frame_loss(&mut self, id: i32, lost_frames: u32) {
+        if lost_frames == 0 {
+            return;
+        }
+        let now = self.now();
+        let Some(user) = self.users.get_mut(&id) else {
+            return;
+        };
+        user.delay.unrecovered_frames = user.delay.unrecovered_frames.saturating_add(lost_frames);
+        user.delay.last_congestion_at = Some(now);
+        if self.in_vbr_state()
+            && self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64
+        {
+            self.adjust_ratio(false);
+        }
+    }
+
     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
+        let now = self.now();
         let Some(user) = self.users.get_mut(&id) else {
             return;
         };
         if elapsed <= 2000 {
             return;
         }
+        user.delay.last_congestion_at = Some(now);
         user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
         user.delay.add_delay(elapsed as u32);
         // Halve for every second the probe stays out beyond the first: two seconds
@@ -675,6 +734,22 @@ impl VideoQoS {
     pub fn update_display_data(&mut self, video_service_name: &str, send_counter: usize) {
         if let Some(display) = self.displays.get_mut(video_service_name) {
             display.send_counter += send_counter;
+        }
+        let now = self.now();
+        for user in self.users.values_mut() {
+            let cap = user.fps_cap();
+            if user.delay.fps.is_some_and(|fps| fps < cap)
+                && !user.delay.needs_bitrate_reduction()
+                && user.delay.stall_ticks == 0
+                && user.delay.last_congestion_at.map_or(false, |t| {
+                    now.saturating_duration_since(t).as_secs() >= BROKEN_PROBE_SECS
+                })
+            {
+                if let Some(fps) = user.delay.fps.as_mut() {
+                    *fps = (*fps + 1).min(cap);
+                }
+                user.delay.last_congestion_at = Some(now);
+            }
         }
         self.adjust_fps();
         let abr_enabled = self.in_vbr_state();
@@ -755,11 +830,33 @@ impl VideoQoS {
         self.displays.values_mut().for_each(|d| d.send_counter = 0);
     }
 
+    fn apply_broken_ceiling(&mut self, current_ratio: f32, candidate: f32, min: f32) -> f32 {
+        let (Some(broken), Some(broken_at)) = (self.broken_ratio, self.broken_at) else {
+            return candidate;
+        };
+        let elapsed = self.since(broken_at).as_secs();
+        if elapsed < BROKEN_COOLDOWN_SECS {
+            return current_ratio;
+        }
+        if elapsed < BROKEN_PROBE_SECS {
+            let ceiling = (broken * BROKEN_CEILING_FACTOR).max(min);
+            return if current_ratio >= ceiling {
+                current_ratio
+            } else {
+                candidate.min(ceiling)
+            };
+        }
+        self.broken_ratio = None;
+        self.broken_at = None;
+        candidate.min(current_ratio * 1.05)
+    }
+
     // Adjust quality ratio based on network delay and screen changes
     fn adjust_ratio(&mut self, dynamic_screen: bool) {
         if !self.in_vbr_state() {
             return;
         }
+        let now = self.now();
         // Get maximum delay from all users
         let max_delay = self.users.iter().map(|u| u.1.delay.avg_delay()).max();
         let Some(max_delay) = max_delay else {
@@ -782,6 +879,11 @@ impl VideoQoS {
         let target_ratio = self.latest_quality().ratio();
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
+        let any_frame_loss = self.users.values().any(|u| u.delay.unrecovered_frames > 0);
+        let in_hold_band = self.users.values().any(|u| u.delay.in_fec_hold_band());
+        let climbed_recently = self.last_climb_at.map_or(false, |t| {
+            self.since(t).as_secs() <= RECENT_CLIMB_WINDOW_SECS
+        });
 
         // Calculate ratio for adding 150kbps bandwidth
         let ratio_add_150kbps = if current_bitrate > 0 {
@@ -800,16 +902,25 @@ impl VideoQoS {
         // comes down hard.  Increases need every viewer below the threshold.
         if let Some(factor) = reduction {
             v = current_ratio * factor;
-        } else if max_delay < 50 {
-            if dynamic_screen {
-                v = current_ratio * 1.15;
+            if any_frame_loss || climbed_recently {
+                self.broken_ratio = Some(
+                    self.broken_ratio
+                        .map_or(current_ratio, |b| b.min(current_ratio).max(min)),
+                );
+                self.broken_at = Some(now);
             }
-        } else if max_delay < 100 {
-            if dynamic_screen {
-                v = current_ratio * 1.1;
+        } else if !in_hold_band {
+            if max_delay < 50 {
+                if dynamic_screen {
+                    v = current_ratio * 1.15;
+                }
+            } else if max_delay < 100 {
+                if dynamic_screen {
+                    v = current_ratio * 1.1;
+                }
+            } else if dynamic_screen {
+                v = current_ratio * 1.05;
             }
-        } else if dynamic_screen {
-            v = current_ratio * 1.05;
         }
 
         // Limit quality increase rate for better stability
@@ -822,24 +933,34 @@ impl VideoQoS {
             }
         }
 
+        if reduction.is_none() && v > current_ratio {
+            v = self.apply_broken_ceiling(current_ratio, v, min);
+        }
+
         if reduction.is_some() {
             for user in self.users.values_mut() {
-                if user.delay.needs_bitrate_reduction()
-                    && user.delay.replies_after_bitrate_reduction.is_none()
-                {
-                    // One outstanding probe may have started before the bitrate change.
-                    user.delay.replies_after_bitrate_reduction =
-                        Some(if v.clamp(min, max) < current_ratio {
-                            0
-                        } else {
-                            2
-                        });
+                if user.delay.needs_bitrate_reduction() {
+                    user.delay.last_congestion_at = Some(now);
+                    if user.delay.replies_after_bitrate_reduction.is_none() {
+                        // One outstanding probe may have started before the bitrate change.
+                        user.delay.replies_after_bitrate_reduction =
+                            Some(if v.clamp(min, max) < current_ratio {
+                                0
+                            } else {
+                                2
+                            });
+                    }
                 }
+                user.delay.unrecovered_frames = 0;
             }
         }
-        self.ratio = v.clamp(min, max);
+        let next_ratio = v.clamp(min, max);
+        if reduction.is_none() && next_ratio > current_ratio {
+            self.last_climb_at = Some(now);
+        }
+        self.ratio = next_ratio;
         self.reset_send_counters();
-        self.adjust_ratio_instant = self.now();
+        self.adjust_ratio_instant = now;
     }
 
     // Adjust fps based on network delay and user response time
@@ -995,6 +1116,128 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    fn abr_qos() -> VideoQoS {
+        let mut qos = smoke::session(FPS, Quality::Best);
+        qos.abr_config = true;
+        qos.new_display("disp".to_owned());
+        qos.set_support_changing_quality("disp", true);
+        qos.ratio = 1.0;
+        qos.store_bitrate(6000);
+        qos.advance_ms(4000);
+        qos.user_network_delay(1, 10);
+        qos.advance_ms(3000);
+        qos
+    }
+
+    #[test]
+    fn fec_hold_band_holds_ratio_between_1_and_6_percent_raw_loss() {
+        let mut qos = abr_qos();
+        let start = qos.ratio();
+        qos.user_media_loss(1, 0.04);
+        for _ in 0..9 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("disp", 30);
+        }
+        assert_eq!(
+            qos.ratio(),
+            start,
+            "4% raw loss with zero post-FEC frame loss must hold ratio steady"
+        );
+    }
+
+    #[test]
+    fn post_fec_unrecovered_frame_loss_cuts_immediately_and_arms_10s_cooldown() {
+        let mut qos = abr_qos();
+        let before = qos.ratio();
+        qos.user_frame_loss(1, 2);
+        let cut = qos.ratio();
+        assert!(cut < before, "unrecovered frame loss must cut ratio");
+
+        // During the 10 s stabilization cooldown, clean traffic does not climb.
+        for _ in 0..8 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("disp", 30);
+        }
+        assert_eq!(
+            qos.ratio(),
+            cut,
+            "ratio must remain held during 10 s post-cut cooldown"
+        );
+    }
+
+    #[test]
+    fn climb_into_ceiling_caps_at_90_percent_broken_until_60s_probe() {
+        let mut qos = abr_qos();
+        qos.ratio = 0.8;
+        qos.store_bitrate(4800);
+        // Trigger a clean climb so `last_climb_at` is set.
+        for _ in 0..4 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("disp", 30);
+        }
+        let peak = qos.ratio();
+        assert!(peak > 0.8);
+
+        // Hit heavy congestion shortly after climbing -> records `broken_ratio = peak`.
+        qos.advance_ms(3000);
+        qos.user_frame_loss(1, 5);
+        let after_cut = qos.ratio();
+        let ceiling = peak * BROKEN_CEILING_FACTOR;
+        assert!(after_cut < ceiling);
+
+        // Advance past 10 s cooldown, staying within 60 s probe window: climb caps at 90% of peak.
+        for _ in 0..40 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("disp", 30);
+        }
+        assert!(
+            qos.ratio() <= ceiling + 1e-4,
+            "ratio {} must stay capped at 90% ceiling {}",
+            qos.ratio(),
+            ceiling
+        );
+        assert!(
+            qos.ratio() > after_cut,
+            "ratio should climb up to the 90% ceiling"
+        );
+
+        // Advance past 60 s clean window: probe lifts past the 90% ceiling.
+        for _ in 0..25 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 10);
+            qos.update_display_data("disp", 30);
+        }
+        assert!(
+            qos.ratio() > ceiling,
+            "ratio {} should probe past ceiling {} after 60 s",
+            qos.ratio(),
+            ceiling
+        );
+    }
+
+    #[test]
+    fn degraded_fps_recovers_while_ratio_sits_in_fec_hold_band() {
+        let mut qos = abr_qos();
+        qos.users.get_mut(&1).unwrap().delay.fps = Some(12);
+        qos.users.get_mut(&1).unwrap().delay.last_congestion_at = Some(qos.now());
+        qos.adjust_fps();
+        assert_eq!(qos.fps(), 12);
+
+        let ratio_before = qos.ratio();
+        qos.user_media_loss(1, 0.03);
+        qos.advance_ms(BROKEN_PROBE_SECS * 1000);
+        qos.update_display_data("disp", 30);
+        assert_eq!(qos.ratio(), ratio_before, "ratio stays in FEC hold band");
+        assert!(
+            qos.fps() > 12,
+            "degraded FPS should step up after 60 s clean even in FEC hold band"
+        );
     }
 
     mod adaptation;

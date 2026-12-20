@@ -896,6 +896,19 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
+                    #[cfg(target_os = "macos")]
+                    let frame = if encoder.use_iosurface() {
+                        match &frame {
+                            scrap::Frame::PixelBuffer(pb) => match pb.iosurface() {
+                                Some(surface) => EncodeInput::Iosurface(surface),
+                                None => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
+                            },
+                            _ => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
+                        }
+                    } else {
+                        frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?
+                    };
+                    #[cfg(not(target_os = "macos"))]
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
                     let result = handle_one_frame(
@@ -963,13 +976,25 @@ fn run(vs: VideoService) -> ResultType<()> {
                 // A static screen gives no new frame to carry the requested key frame. Re-encode
                 // the last one, as a refresh would capture it again; textures leave none to reuse.
                 if key_frame_requested {
-                    if yuv.is_empty() {
+                    #[cfg(target_os = "macos")]
+                    let repeat_iosurface = encoder.use_iosurface() && !first_frame;
+                    #[cfg(not(target_os = "macos"))]
+                    let repeat_iosurface = false;
+                    if yuv.is_empty() && !repeat_iosurface {
                         sp.set_option_bool(OPTION_REFRESH, true);
                     } else {
+                        #[cfg(target_os = "macos")]
+                        let repeat_input = if yuv.is_empty() {
+                            EncodeInput::Repeat
+                        } else {
+                            EncodeInput::YUV(&yuv)
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let repeat_input = EncodeInput::YUV(&yuv);
                         let result = handle_one_frame(
                             display_idx,
                             &sp,
-                            EncodeInput::YUV(&yuv),
+                            repeat_input,
                             ms,
                             &mut encoder,
                             recorder.clone(),
@@ -1170,6 +1195,19 @@ fn get_encoder_config(
     let negotiated_codec = Encoder::negotiated_codec();
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
+            #[cfg(target_os = "macos")]
+            if _source == VideoSource::Monitor
+                && scrap::codec::enable_hwcodec_option()
+                && scrap::quartz::vt_encoder::VtEncoder::is_available(negotiated_codec)
+            {
+                return EncoderCfg::VT(scrap::quartz::vt_encoder::VtEncoderConfig {
+                    width: c.width,
+                    height: c.height,
+                    quality,
+                    codec: negotiated_codec,
+                    keyframe_interval,
+                });
+            }
             #[cfg(feature = "vram")]
             if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
@@ -1387,6 +1425,9 @@ fn handle_one_frame(
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
+        Ok(vf) if vf.union.is_none() => {
+            *encode_fail_counter = 0;
+        }
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;

@@ -47,14 +47,11 @@ impl crate::TraitCapturer for Capturer {
                 mem::swap(&mut frame, &mut handle);
 
                 match frame {
-                    Some(mut frame) => {
-                        frame.surface_to_bgra(self.height());
-                        Ok(Frame::PixelBuffer(PixelBuffer {
-                            source: PixelSource::Screen(frame),
-                            width: self.width(),
-                            height: self.height(),
-                        }))
-                    }
+                    Some(frame) => Ok(Frame::PixelBuffer(PixelBuffer {
+                        source: PixelSource::Screen(frame),
+                        width: self.width(),
+                        height: self.height(),
+                    })),
 
                     None => Err(io::ErrorKind::WouldBlock.into()),
                 }
@@ -96,12 +93,20 @@ impl<'a> PixelBuffer<'a> {
             height,
         }
     }
+
+    #[inline]
+    pub fn iosurface(&self) -> Option<crate::quartz::ffi::IOSurfaceRef> {
+        match &self.source {
+            PixelSource::Screen(frame) => Some(frame.surface()),
+            PixelSource::Bytes { .. } => None,
+        }
+    }
 }
 
 impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
     fn data(&self) -> &[u8] {
         match &self.source {
-            PixelSource::Screen(frame) => &**frame,
+            PixelSource::Screen(frame) => frame.bgra_bytes(self.height),
             PixelSource::Bytes { data, .. } => data,
         }
     }
@@ -116,7 +121,7 @@ impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
 
     fn stride(&self) -> Vec<usize> {
         match &self.source {
-            PixelSource::Screen(frame) => vec![frame.stride()],
+            PixelSource::Screen(frame) => vec![frame.bgra_stride(self.height)],
             PixelSource::Bytes { stride, .. } => vec![*stride],
         }
     }

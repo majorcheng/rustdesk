@@ -69,9 +69,11 @@ impl Default for Config {
             cursor: false,
             letterbox: true,
             throttle: 0.0,
-            // One slot of backlog is the whole point: the handler above keeps only the newest
-            // frame, so any extra queue depth is pure added latency in front of the encoder.
-            queue_length: 1,
+            // Four pool slots let the zero-copy VideoToolbox encoder retain the latest
+            // IOSurface for static-screen repeats without starving CGDisplayStream;
+            // `common::quartz::Capturer` still overwrites a single `Option<Frame>` slot,
+            // so capture queue latency remains zero extra frames.
+            queue_length: 4,
         }
     }
 }

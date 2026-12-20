@@ -959,6 +959,173 @@ pub fn release_pressed_keys() {
     fix_key_down_timeout(true);
 }
 
+const HEARTBEAT_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(500);
+const HEARTBEAT_POLL_ACTIVE: Duration = Duration::from_millis(100);
+const HEARTBEAT_POLL_IDLE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug)]
+struct HeartbeatEntry {
+    last_seen: Instant,
+    buttons_down: u8,
+    keys_held: bool,
+}
+
+#[derive(Default)]
+struct HeartbeatWatchdog {
+    conns: HashMap<i32, HeartbeatEntry>,
+}
+
+impl HeartbeatWatchdog {
+    fn note_heartbeat(&mut self, conn: i32, mask: u32, now: Instant) {
+        self.conns.insert(
+            conn,
+            HeartbeatEntry {
+                last_seen: now,
+                buttons_down: (mask & 0xFF) as u8,
+                keys_held: (mask & 0x100) != 0,
+            },
+        );
+    }
+
+    fn note_mouse(&mut self, conn: i32, evt: &MouseEvent, now: Instant) {
+        let Some(entry) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        entry.last_seen = now;
+        let evt_type = evt.mask & MOUSE_TYPE_MASK;
+        let buttons = ((evt.mask >> 3) & 0xFF) as u8;
+        match evt_type {
+            MOUSE_TYPE_DOWN => entry.buttons_down |= buttons,
+            MOUSE_TYPE_UP => entry.buttons_down &= !buttons,
+            _ => {}
+        }
+    }
+
+    fn note_key(&mut self, conn: i32, down: bool, press: bool, now: Instant) {
+        let Some(entry) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        entry.last_seen = now;
+        if down && !press {
+            entry.keys_held = true;
+        }
+    }
+
+    fn remove(&mut self, conn: i32) -> u8 {
+        self.conns
+            .remove(&conn)
+            .map_or(0, |entry| entry.buttons_down)
+    }
+
+    fn has_active_held(&self) -> bool {
+        self.conns
+            .values()
+            .any(|e| e.buttons_down != 0 || e.keys_held)
+    }
+
+    fn collect_expired(&mut self, now: Instant) -> Vec<(i32, u8, bool)> {
+        let mut expired = Vec::new();
+        for (&conn, entry) in self.conns.iter_mut() {
+            if (entry.buttons_down != 0 || entry.keys_held)
+                && now.saturating_duration_since(entry.last_seen) >= HEARTBEAT_WATCHDOG_TIMEOUT
+            {
+                expired.push((conn, entry.buttons_down, entry.keys_held));
+                entry.buttons_down = 0;
+                entry.keys_held = false;
+            }
+        }
+        expired
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref HEARTBEAT_WATCHDOG: Mutex<HeartbeatWatchdog> = Default::default();
+}
+
+fn ensure_heartbeat_watchdog_started() {
+    use std::sync::Once;
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| loop {
+            let active = HEARTBEAT_WATCHDOG
+                .lock()
+                .map_or(false, |w| w.has_active_held());
+            std::thread::sleep(if active {
+                HEARTBEAT_POLL_ACTIVE
+            } else {
+                HEARTBEAT_POLL_IDLE
+            });
+            let expired = HEARTBEAT_WATCHDOG
+                .lock()
+                .map(|mut w| w.collect_expired(Instant::now()))
+                .unwrap_or_default();
+            for (conn, buttons, keys) in expired {
+                log::info!(
+                    "Held-input watchdog fired for conn {}: releasing keys={}, buttons=0x{:x}",
+                    conn,
+                    keys,
+                    buttons
+                );
+                if keys {
+                    release_pressed_keys();
+                }
+                if buttons != 0 {
+                    release_mouse_buttons(buttons);
+                }
+            }
+        });
+    });
+}
+
+fn release_mouse_buttons(mask: u8) {
+    let release = move || {
+        let mut en = ENIGO.lock().unwrap();
+        for (bit, btn) in [
+            (MOUSE_BUTTON_LEFT as u8, MouseButton::Left),
+            (MOUSE_BUTTON_RIGHT as u8, MouseButton::Right),
+            (MOUSE_BUTTON_WHEEL as u8, MouseButton::Middle),
+            (MOUSE_BUTTON_BACK as u8, MouseButton::Back),
+            (MOUSE_BUTTON_FORWARD as u8, MouseButton::Forward),
+        ] {
+            if mask & bit != 0 {
+                en.mouse_up(btn);
+            }
+        }
+    };
+    #[cfg(target_os = "macos")]
+    QUEUE.exec_async(release);
+    #[cfg(not(target_os = "macos"))]
+    release();
+}
+
+pub fn note_input_heartbeat(conn: i32, mask: u32) {
+    ensure_heartbeat_watchdog_started();
+    if let Ok(mut wd) = HEARTBEAT_WATCHDOG.lock() {
+        wd.note_heartbeat(conn, mask, Instant::now());
+    }
+}
+
+pub fn note_heartbeat_mouse(conn: i32, evt: &MouseEvent) {
+    if let Ok(mut wd) = HEARTBEAT_WATCHDOG.lock() {
+        wd.note_mouse(conn, evt, Instant::now());
+    }
+}
+
+pub fn note_heartbeat_key(conn: i32, down: bool, press: bool) {
+    if let Ok(mut wd) = HEARTBEAT_WATCHDOG.lock() {
+        wd.note_key(conn, down, press, Instant::now());
+    }
+}
+
+pub fn clear_input_heartbeat(conn: i32) {
+    let buttons = HEARTBEAT_WATCHDOG
+        .lock()
+        .map_or(0, |mut wd| wd.remove(conn));
+    if buttons != 0 {
+        release_mouse_buttons(buttons);
+    }
+}
+
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn clear_remapped_keycode() {
@@ -2844,6 +3011,29 @@ mod cursor_shape_tests {
             cursor_data_message(u64::MAX - 1).is_none(),
             "a reset forgets them"
         );
+    }
+
+    #[test]
+    fn heartbeat_watchdog_releases_after_500ms_and_ignores_legacy_peers() {
+        let t0 = Instant::now();
+        let mut wd = HeartbeatWatchdog::default();
+        // Legacy peer (conn 1) never sends a heartbeat -> note_mouse does not register it.
+        let down = MouseEvent {
+            mask: MOUSE_TYPE_DOWN | (MOUSE_BUTTON_LEFT << 3),
+            ..Default::default()
+        };
+        wd.note_mouse(1, &down, t0);
+        assert!(wd.collect_expired(t0 + Duration::from_secs(10)).is_empty());
+
+        // Heartbeat-enabled peer (conn 2) holds left button + a key.
+        wd.note_heartbeat(2, (MOUSE_BUTTON_LEFT as u32) | 0x100, t0);
+        assert!(wd
+            .collect_expired(t0 + Duration::from_millis(400))
+            .is_empty());
+        let expired = wd.collect_expired(t0 + HEARTBEAT_WATCHDOG_TIMEOUT);
+        assert_eq!(expired, vec![(2, MOUSE_BUTTON_LEFT as u8, true)]);
+        // Once released, it does not fire repeatedly.
+        assert!(wd.collect_expired(t0 + Duration::from_secs(2)).is_empty());
     }
 }
 
