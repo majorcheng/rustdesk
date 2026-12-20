@@ -1776,16 +1776,48 @@ async fn punch_tcp_until_connected(
             None
         }
     };
+    let quic_addr = listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .unwrap_or(local_addr);
+    let quic_ep = match crate::quic_direct::listen_addr(quic_addr) {
+        Ok(ep) => Some(ep),
+        Err(err) => {
+            log::debug!("Direct QUIC listen on {quic_addr} skipped: {err}");
+            None
+        }
+    };
     // Bounds both halves: the punch keeps the mapping open only while the accept is still
     // willing to take a connection through it.
-    let until = Instant::now() + Duration::from_millis(CONNECT_TIMEOUT);
+    let quic_timeout = Duration::from_millis(CONNECT_TIMEOUT);
+    let quic_accept = async {
+        tokio::time::timeout(
+            quic_timeout,
+            crate::quic_direct::accept_one_or_pending(quic_ep, quic_timeout),
+        )
+        .await
+        .ok()
+    };
+    let until = Instant::now() + quic_timeout;
     let punch = punch_until(until, peer_addr, |ms| {
         socket_client::connect_tcp_local(peer_addr, Some(local_addr), ms)
     });
     let Some(listener) = listener else {
-        if let Some(stream) = punch.await {
-            drop(slot);
-            serve_punched(server, stream, peer_addr, meta).await;
+        select! {
+            biased;
+            Some((stream, addr, media)) = quic_accept => {
+                drop(slot);
+                let mut meta = meta;
+                meta.quic = Some(media);
+                if let Err(err) = crate::server::create_tcp_connection(server, stream, addr, true, meta).await {
+                    log::warn!("Failed to serve Direct QUIC connection from {addr}: {err}");
+                }
+            }
+            Some(stream) = punch => {
+                drop(slot);
+                serve_punched(server, stream, peer_addr, meta).await;
+            }
+            else => {}
         }
         return;
     };
@@ -1822,11 +1854,22 @@ async fn punch_tcp_until_connected(
     // no test on the connection itself can tell the two apart before `create_tcp_connection` has
     // spoken to it - so the invariant is kept here, by there being no second serve.
     let punched = select! {
+        // Prefer Direct QUIC on the same punched port when the controller dials UDP first.
+        biased;
+        Some((stream, addr, media)) = quic_accept => {
+            drop(listener);
+            drop(slot);
+            let mut meta = meta;
+            meta.quic = Some(media);
+            if let Err(err) = crate::server::create_tcp_connection(server, stream, addr, true, meta).await {
+                log::warn!("Failed to serve Direct QUIC connection from {addr}: {err}");
+            }
+            return;
+        }
         // Both ready at once is two connections, not one seen twice - a crossing carries the
         // punch's four-tuple, which the listener never matches - and the punch is the one kept:
         // it is known to have met something at the address hbbs gave, where the accept takes
         // any address, and dropping it would reset the connection the controller is opening.
-        biased;
         Some(stream) = punch => stream,
         Some((stream, addr)) = accept => {
             drop(slot);

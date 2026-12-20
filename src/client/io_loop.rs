@@ -426,16 +426,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                 upgraded.into_parts();
                             retired_relay_media = media_path.replace(media.clone());
                             self.media_path = Some(media);
-                            prev_rx_media =
-                                Some(std::mem::replace(&mut rx_media, new_rx_media));
-                            prev_rx_message =
-                                Some(std::mem::replace(&mut rx_message, new_rx_message));
+                            let old_rx_media = std::mem::replace(&mut rx_media, new_rx_media);
+                            let old_rx_message =
+                                std::mem::replace(&mut rx_message, new_rx_message);
+                            if retired_relay_media.is_some() {
+                                prev_rx_media = Some(old_rx_media);
+                                prev_rx_message = Some(old_rx_message);
+                            } else {
+                                _media_tx = None;
+                            }
                             _upgraded_keepalive = Some(keepalive);
                             direct = true;
                             self.is_direct_session = true;
                             self.handler.set_connection_type(is_secured, true, "QUIC");
                             log::info!(
-                                "Upgraded relayed session media in-band to Direct QUIC ({})",
+                                "Upgraded session media in-band to Direct QUIC ({})",
                                 remote_addr
                             );
                         }
@@ -2151,7 +2156,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
 
                             if !self.is_connected
-                                && !self.is_direct_session
+                                && (!self.is_direct_session || self.media_path.is_none())
                                 && !self.upgrade_offered
                                 && self.peer_info.support_direct_quic_upgrade
                                 && !self.handler.is_force_relay()

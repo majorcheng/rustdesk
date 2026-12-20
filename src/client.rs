@@ -580,11 +580,20 @@ impl Client {
             )
             .await;
         }
-        let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
+        // Give the UDP/QUIC-capable round a short headstart so a pure TCP fallback does not
+        // preempt QUIC or open a duplicate connection when Direct QUIC succeeds immediately.
+        let delayed_fallback = async move {
+            tokio::time::sleep(crate::quic_direct::DIRECT_QUIC_HEADSTART).await;
+            fallback_fut.await
         }
+        .boxed();
+        race_transports_prefer_webrtc(
+            preferred_fut,
+            vec![delayed_fallback],
+            400,
+            |result| result.0 .1 && result.0 .4 == "QUIC",
+        )
+        .await
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -1518,8 +1527,9 @@ impl Client {
         // Each attempt carries whether its path is direct (5th field). TCP/UDP/IPv6/QUIC punch are
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
-        let try_local_quic = is_local && !Config::is_proxy();
-        if try_local_quic {
+        let has_udp_nat = udp_socket_nat.is_some();
+        let try_direct_quic = !Config::is_proxy() && !has_udp_nat;
+        if try_direct_quic {
             direct_futures.push(
                 async move {
                     let (conn, transport) = crate::quic_direct::connect_addr_unregistered(
@@ -1535,7 +1545,7 @@ impl Client {
         if allow_tcp_punch {
             direct_futures.push(
                 async move {
-                    if try_local_quic {
+                    if try_direct_quic || has_udp_nat {
                         tokio::time::sleep(crate::quic_direct::DIRECT_QUIC_HEADSTART).await;
                     }
                     let conn = connect_tcp_local(peer, Some(local_addr), connect_timeout).await?;
