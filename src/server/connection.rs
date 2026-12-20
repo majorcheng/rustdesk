@@ -325,6 +325,8 @@ enum MessageInput {
     Key((KeyEvent, bool)),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    ReleaseKeys,
     BlockOn,
     BlockOff,
 }
@@ -942,6 +944,10 @@ impl Connection<'_> {
                             }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                if !enabled && conn.authorized {
+                                    conn.tx_input.send(MessageInput::ReleaseKeys).ok();
+                                }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -1080,6 +1086,10 @@ impl Connection<'_> {
                                     );
                                 }
                                 _ => {
+                                    let clip = crate::clipboard_file::clear_file_size_flags_for_old_peer(
+                                        clip,
+                                        hbb_common::get_version_number(&conn.lr.version),
+                                    );
                                     allow_err!(conn.send_msg(&clip_2_msg(clip)).await);
                                 }
                             }
@@ -1142,6 +1152,8 @@ impl Connection<'_> {
                         ipc::Data::FileBlockFromCM { id, file_num, data, compressed, conn_id } => {
                             if conn_id == conn.inner.id() {
                                 conn.handle_file_block_from_cm(id, file_num, data, compressed).await;
+                                // Cancelled jobs also release their outstanding slots.
+                                conn.send_to_cm(ipc::Data::FileBlockConsumed);
                             }
                         }
                         ipc::Data::FileReadDone { id, file_num, conn_id } => {
@@ -1245,7 +1257,7 @@ impl Connection<'_> {
                                 }
                             }
                             Err(err) =>  {
-                                conn.on_close(&err.to_string(), false).await;
+                                conn.on_close(&err.to_string(), true).await;
                                 break;
                             }
                         }
@@ -1274,7 +1286,7 @@ impl Connection<'_> {
                         }
                     }
                     if let Err(err) = res {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_close(&err.to_string(), true).await;
                         break;
                     }
                 },
@@ -1324,7 +1336,7 @@ impl Connection<'_> {
                             #[cfg(not(target_os = "ios"))]
                             if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
                                 if let Err(err) = conn.send_msg(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
+                                    conn.on_close(&err.to_string(), true).await;
                                     break;
                                 }
                                 continue;
@@ -1335,7 +1347,7 @@ impl Connection<'_> {
 
                     let msg: &Message = &msg;
                     if let Err(err) = conn.send_msg(msg).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_close(&err.to_string(), true).await;
                         break;
                     }
                 },
@@ -1353,6 +1365,15 @@ impl Connection<'_> {
                         ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::OffUnknown, impl_key)) => {
                             if privacy_mode::get_cur_impl_key().as_deref() == Some(impl_key.as_str()) {
                                 conn.privacy_preparation = None;
+                                conn.send(crate::common::make_privacy_mode_msg(
+                                    back_notification::PrivacyModeState::PrvOffUnknown,
+                                    impl_key,
+                                )).await;
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::OffUnknown, impl_key)) => {
+                            if privacy_mode::get_cur_impl_key().as_deref() == Some(impl_key.as_str()) {
                                 conn.send(crate::common::make_privacy_mode_msg(
                                     back_notification::PrivacyModeState::PrvOffUnknown,
                                     impl_key,
@@ -1434,6 +1455,9 @@ impl Connection<'_> {
 
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
             if video_privacy_conn_id == id {
+                // A close without `on_close` would lock only after the outputs are shown again.
+                #[cfg(target_os = "linux")]
+                conn.on_close("End", true).await;
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
@@ -1505,6 +1529,7 @@ impl Connection<'_> {
     fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
         let mut block_input_mode = false;
         let mut deferred = None;
+        let mut sent_keys = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1526,6 +1551,7 @@ impl Connection<'_> {
                         );
                     }
                     MessageInput::Key((mut msg, press)) => {
+                        sent_keys = true;
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
@@ -1541,6 +1567,7 @@ impl Connection<'_> {
                     MessageInput::Pointer((msg, id)) => {
                         handle_pointer(&msg, id);
                     }
+                    MessageInput::ReleaseKeys => release_pressed_keys(),
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
                         if ok {
@@ -1576,10 +1603,17 @@ impl Connection<'_> {
                 }
             }
         }
+        // The session is gone, so a key it holds gets no key-up. Only a session that typed:
+        // this thread starts before login, and the release also lifts keys other sessions hold.
+        if sent_keys {
+            release_pressed_keys();
+        }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         #[cfg(target_os = "macos")]
-        reset_input_ondisconn();
+        if sent_keys {
+            reset_input_ondisconn();
+        }
         log::debug!("Input thread exited");
     }
 
@@ -2250,7 +2284,7 @@ impl Connection<'_> {
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
             );
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
@@ -2793,7 +2827,7 @@ impl Connection<'_> {
 
     // Auto Login: the password and Return the client would otherwise type itself, typed only if a
     // check right before finds the logon or lock screen.
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     async fn type_auto_login_password(&self, password: String) {
         // A peer can send this at any rate, hence the throttled logs.
         let at_logon_screen = tokio::task::spawn_blocking(crate::platform::is_logon_screen)
@@ -3710,7 +3744,7 @@ impl Connection<'_> {
                     }
                     self.update_auto_disconnect_timer();
                 }
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
                 Some(message::Union::OsLogin(login)) => {
                     if self.peer_keyboard_enabled() {
                         self.type_auto_login_password(login.password).await;
@@ -4024,6 +4058,7 @@ impl Connection<'_> {
                                                 include_hidden: s.include_hidden,
                                                 conn_id: self.inner.id(),
                                                 overwrite_detection: od,
+                                                pipelined: true,
                                             });
                                         } else {
                                             // Handle file reading in Connection on non-Windows
@@ -5749,6 +5784,8 @@ impl Connection<'_> {
             privacy_mode::macos::turn_off_before_lock(self.inner.id());
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             lock_screen().await;
+            #[cfg(target_os = "linux")]
+            privacy_mode::linux::wait_locked(self.inner.id()).await;
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let data = if self.chat_unanswered || self.file_transferred && cfg!(feature = "flutter") {
@@ -5858,7 +5895,7 @@ impl Connection<'_> {
         let mut block = FileTransferBlock::new();
         block.id = id;
         block.file_num = file_num;
-        block.data = data.to_vec().into();
+        block.data = data;
         block.compressed = compressed;
 
         let mut msg = Message::new();
