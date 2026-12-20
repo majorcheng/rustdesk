@@ -79,6 +79,7 @@ pub mod virtual_display_manager;
 
 mod bulk_stream;
 mod kcp_stream;
+mod quic_direct;
 mod quic_relay;
 mod relay_datagram;
 mod relay_media;

@@ -76,17 +76,17 @@ pub fn configured_transport() -> RelayTransport {
     ))
 }
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const KEEP_ALIVE: Duration = Duration::from_secs(15);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// Cap on bytes the relay may hold after `send` returns.
 ///
 /// quinn's default is 10 MB across the connection, which on a 3 Mbps uplink is ~27 s of
 /// backlog; the video path relies on `send` blocking to keep only one frame in flight, and
 /// that flow control does nothing when the socket swallows ten megabytes.
-const SEND_WINDOW: u64 = 384 * 1024;
-const STREAM_RECEIVE_WINDOW: u64 = 256 * 1024;
-const CONNECTION_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+pub(crate) const SEND_WINDOW: u64 = 384 * 1024;
+pub(crate) const STREAM_RECEIVE_WINDOW: u64 = 256 * 1024;
+pub(crate) const CONNECTION_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 
 /// Inbound datagram buffer for the media path (QUIC DATAGRAM is not retransmitted).
 const DATAGRAM_RECV_BUFFER: usize = 1024 * 1024;
@@ -247,17 +247,26 @@ fn client_config(pin: [u8; 32]) -> ResultType<ClientConfig> {
     Ok(config)
 }
 
-/// One open QUIC relay connection: the session byte stream plus the datagram channel.
+pub(crate) enum QuicMode {
+    Relay {
+        relay_addr: SocketAddr,
+        pin: [u8; 32],
+        connect_timeout: Duration,
+        request: Mutex<Option<RendezvousMessage>>,
+    },
+    DirectServer {
+        local_cert_fp: String,
+    },
+    DirectClient {
+        peer_cert_fp: String,
+    },
+}
+
+/// One open QUIC connection: the session byte stream plus the datagram channel.
 pub struct QuicRelayTransport {
     connection: Connection,
-    _endpoint: quinn::Endpoint,
-    /// The relay, and what it takes to reach it again for a second connection.
-    relay_addr: SocketAddr,
-    pin: [u8; 32],
-    connect_timeout: Duration,
-    /// The relay request the session stream carried, replayed on a second connection so the
-    /// relay pairs it with the peer's matching one. `None` before it is sent.
-    request: Mutex<Option<RendezvousMessage>>,
+    _endpoint: Option<quinn::Endpoint>,
+    mode: QuicMode,
 }
 
 /// Suffix the session uuid carries on the bulk connection. Both ends derive it the same way, so
@@ -265,46 +274,141 @@ pub struct QuicRelayTransport {
 const BULK_UUID_SUFFIX: &str = "_b";
 
 impl QuicRelayTransport {
-    /// Whether this session may move bulk traffic onto a connection of its own.
+    pub(crate) fn wrap_direct(
+        connection: Connection,
+        endpoint: Option<quinn::Endpoint>,
+        local_addr: SocketAddr,
+        send: SendStream,
+        recv: RecvStream,
+        mode: QuicMode,
+    ) -> (Stream, Arc<Self>) {
+        let transport = Arc::new(Self {
+            connection,
+            _endpoint: endpoint,
+            mode,
+        });
+        let io = QuicIo {
+            transport: transport.clone(),
+            send,
+            recv,
+            close_conn_on_drop: true,
+        };
+        let framed = FramedStream(
+            tokio_util::codec::Framed::new(DynTcpStream(Box::new(io)), BytesCodec::new()),
+            local_addr,
+            None,
+            0,
+        );
+        (Stream::Tcp(framed), transport)
+    }
+
+    fn wrap_secondary_stream(self: &Arc<Self>, send: SendStream, recv: RecvStream) -> Stream {
+        let local_addr = self
+            ._endpoint
+            .as_ref()
+            .and_then(|e| e.local_addr().ok())
+            .unwrap_or_else(|| self.connection.remote_address());
+        let io = QuicIo {
+            transport: self.clone(),
+            send,
+            recv,
+            close_conn_on_drop: false,
+        };
+        let framed = FramedStream(
+            tokio_util::codec::Framed::new(DynTcpStream(Box::new(io)), BytesCodec::new()),
+            local_addr,
+            None,
+            0,
+        );
+        Stream::Tcp(framed)
+    }
+
+    pub fn is_direct(&self) -> bool {
+        matches!(
+            self.mode,
+            QuicMode::DirectServer { .. } | QuicMode::DirectClient { .. }
+        )
+    }
+
+    pub fn cert_fingerprint(&self, local: bool) -> Option<&str> {
+        match (&self.mode, local) {
+            (QuicMode::DirectServer { local_cert_fp }, true) => Some(local_cert_fp.as_str()),
+            (QuicMode::DirectClient { peer_cert_fp }, false) => Some(peer_cert_fp.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether this session may move bulk traffic onto a connection or stream of its own.
     ///
-    /// Bot sessions are excluded: their token signs the session uuid, so the relay rejects a
-    /// connection carrying any other uuid -- and closes the whole connection with it.
+    /// Bot relay sessions are excluded: their token signs the session uuid, so the relay rejects
+    /// a connection carrying any other uuid -- and closes the whole connection with it.
     pub fn supports_bulk(&self) -> bool {
-        !self.is_bot_session()
+        match &self.mode {
+            QuicMode::Relay { .. } => !self.is_bot_session(),
+            QuicMode::DirectServer { .. } | QuicMode::DirectClient { .. } => true,
+        }
     }
 
     fn is_bot_session(&self) -> bool {
-        self.request.lock().map_or(false, |request| {
-            request
-                .as_ref()
-                .is_some_and(|request| !request.request_relay().token.is_empty())
-        })
+        match &self.mode {
+            QuicMode::Relay { request, .. } => request.lock().map_or(false, |request| {
+                request
+                    .as_ref()
+                    .is_some_and(|request| !request.request_relay().token.is_empty())
+            }),
+            _ => false,
+        }
     }
 
     /// Record the request the session stream is about to carry, so a further stream can send
     /// the same one.
-    pub fn set_request(&self, request: RendezvousMessage) {
-        if let Ok(mut slot) = self.request.lock() {
-            *slot = Some(request);
+    pub fn set_request(&self, req: RendezvousMessage) {
+        if let QuicMode::Relay { request, .. } = &self.mode {
+            if let Ok(mut slot) = request.lock() {
+                *slot = Some(req);
+            }
         }
     }
 
-    /// Open a second relay connection and send the recorded request on it, for bulk traffic.
-    ///
-    /// The request is what pairs it: the relay waits for two legs presenting the same `uuid`,
-    /// and the peer opens its own at the same point in its handshake. The suffix keeps that pair
-    /// apart from the session's own, which is already waiting on the same relay.
+    /// Open the bulk channel: a second relay connection for `hbbr`, or a second bidirectional
+    /// stream on the same QUIC connection for direct/P2P sessions.
     pub async fn open_connection(self: &Arc<Self>) -> ResultType<Stream> {
-        let mut request = self
-            .request
-            .lock()
-            .ok()
-            .and_then(|request| request.clone())
-            .ok_or_else(|| hbb_common::anyhow::anyhow!("relay request not recorded"))?;
-        request.mut_request_relay().uuid.push_str(BULK_UUID_SUFFIX);
-        let (mut stream, _) = connect(self.relay_addr, self.pin, self.connect_timeout).await?;
-        stream.send(&request).await?;
-        Ok(stream)
+        match &self.mode {
+            QuicMode::Relay {
+                relay_addr,
+                pin,
+                connect_timeout,
+                request,
+            } => {
+                let mut req = request
+                    .lock()
+                    .ok()
+                    .and_then(|r| r.clone())
+                    .ok_or_else(|| hbb_common::anyhow::anyhow!("relay request not recorded"))?;
+                req.mut_request_relay().uuid.push_str(BULK_UUID_SUFFIX);
+                let (mut stream, _) = connect(*relay_addr, *pin, *connect_timeout).await?;
+                stream.send(&req).await?;
+                Ok(stream)
+            }
+            QuicMode::DirectClient { .. } => {
+                let (mut send, recv) = self.connection.open_bi().await?;
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut send,
+                    crate::quic_direct::BULK_STREAM_HELLO,
+                )
+                .await?;
+                Ok(self.wrap_secondary_stream(send, recv))
+            }
+            QuicMode::DirectServer { .. } => {
+                let (send, mut recv) = self.connection.accept_bi().await?;
+                let mut hdr = [0u8; 4];
+                tokio::io::AsyncReadExt::read_exact(&mut recv, &mut hdr).await?;
+                if &hdr != crate::quic_direct::BULK_STREAM_HELLO {
+                    hbb_common::bail!("unexpected direct QUIC bulk stream header");
+                }
+                Ok(self.wrap_secondary_stream(send, recv))
+            }
+        }
     }
 
     /// Send one datagram, e.g. a media shard. Errors are recoverable per call.
@@ -339,7 +443,9 @@ impl QuicRelayTransport {
         // The session ends here and the process usually exits right after, which would kill the
         // endpoint driver before it puts the CONNECTION_CLOSE on the wire. Without the frame the
         // relay keeps both legs -- and the peer's privacy mode -- until its write deadline.
-        let _ = tokio::time::timeout(Duration::from_millis(500), self._endpoint.wait_idle()).await;
+        if let Some(ep) = &self._endpoint {
+            let _ = tokio::time::timeout(Duration::from_millis(500), ep.wait_idle()).await;
+        }
     }
 }
 
@@ -347,6 +453,7 @@ struct QuicIo {
     transport: Arc<QuicRelayTransport>,
     send: SendStream,
     recv: RecvStream,
+    close_conn_on_drop: bool,
 }
 
 impl Drop for QuicIo {
@@ -354,6 +461,9 @@ impl Drop for QuicIo {
         // Closing immediately discards stream data still queued; finish the send side
         // first so the peer can read the tail of the session.
         let _ = self.send.finish();
+        if !self.close_conn_on_drop {
+            return;
+        }
         let connection = self.transport.connection.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -474,7 +584,9 @@ fn set_udp_buffer_opt_raw(raw: usize, optname: i32) -> Option<usize> {
     (rc == 0 && actual > 0).then_some(actual as usize)
 }
 
-fn configure_udp_buffers(socket: &std::net::UdpSocket) -> (Option<usize>, Option<usize>) {
+pub(crate) fn configure_udp_buffers(
+    socket: &std::net::UdpSocket,
+) -> (Option<usize>, Option<usize>) {
     #[cfg(unix)]
     let (recv, send) = {
         use std::os::unix::io::AsRawFd;
@@ -566,16 +678,19 @@ pub async fn connect(
     let local_addr = endpoint.local_addr().ok().unwrap_or(addr);
     let transport = Arc::new(QuicRelayTransport {
         connection: connection.clone(),
-        _endpoint: endpoint,
-        relay_addr: addr,
-        pin,
-        connect_timeout: timeout,
-        request: Mutex::new(None),
+        _endpoint: Some(endpoint),
+        mode: QuicMode::Relay {
+            relay_addr: addr,
+            pin,
+            connect_timeout: timeout,
+            request: Mutex::new(None),
+        },
     });
     let io = QuicIo {
         transport: transport.clone(),
         send,
         recv,
+        close_conn_on_drop: true,
     };
     let framed = FramedStream(
         tokio_util::codec::Framed::new(DynTcpStream(Box::new(io)), BytesCodec::new()),

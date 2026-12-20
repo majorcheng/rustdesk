@@ -2909,6 +2909,47 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 const PUNCH_PROBE: [u8; 4] = *b"RDP?";
 const PUNCH_ACK: [u8; 4] = *b"RDP!";
 const PUNCH_PACKET_LEN: usize = 12;
+const PUNCH_QUIC_TAG: u32 = 0x5244_5131;
+const PUNCH_QUIC_ACK_XOR: u64 = 0x0000_0000_5155_4943;
+
+fn mix32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+fn make_quic_punch_tid(rand_hi: u32) -> u64 {
+    let hi = if rand_hi == 0 { 1 } else { rand_hi };
+    let lo = mix32(hi) ^ PUNCH_QUIC_TAG;
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+fn is_quic_punch_tid(tid: u64) -> bool {
+    let hi = (tid >> 32) as u32;
+    let lo = tid as u32;
+    hi != 0 && (mix32(hi) ^ PUNCH_QUIC_TAG) == lo
+}
+
+fn is_quic_initial_packet(buf: &[u8]) -> bool {
+    buf.len() >= 1200 && (buf[0] & 0xf0) == 0xc0 && buf[1..5] == [0, 0, 0, 1]
+}
+
+pub(crate) fn is_punch_control_packet(buf: &[u8]) -> bool {
+    buf.len() == PUNCH_PACKET_LEN && (&buf[..4] == PUNCH_PROBE || &buf[..4] == PUNCH_ACK)
+}
+
+fn same_udp_peer(a: SocketAddr, b: SocketAddr) -> bool {
+    let a = hbb_common::try_into_v4(a);
+    let b = hbb_common::try_into_v4(b);
+    a.ip() == b.ip() && a.port() == b.port()
+}
+
+pub struct UdpPunchNegotiated {
+    pub use_quic: bool,
+    pub first_packet: Option<bytes::BytesMut>,
+}
 
 fn punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_PACKET_LEN] {
     let mut packet = [0u8; PUNCH_PACKET_LEN];
@@ -3012,6 +3053,110 @@ pub async fn punch_udp(
                             tm.elapsed()
                         );
                         return Ok(Some(bytes::BytesMut::from(&data[..n])));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Unconnected UDP hole-punching that also negotiates QUIC vs legacy KCP within the
+/// existing 12-byte `RDP?`/`RDP!` packets so legacy peers continue speaking KCP unchanged.
+pub async fn punch_udp_negotiate(
+    socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
+    listen: bool,
+) -> ResultType<UdpPunchNegotiated> {
+    let tid = make_quic_punch_tid(hbb_common::time_based_rand() as u32);
+    let probe = punch_packet(&PUNCH_PROBE, tid);
+    let mut data = [0u8; 2048];
+    while socket.try_recv_from(&mut data).is_ok() {}
+
+    let mut retry_interval = Duration::from_millis(20);
+    const MAX_INTERVAL: Duration = Duration::from_millis(200);
+    const MAX_TIME: Duration = Duration::from_secs(3);
+    let mut probes_sent = 0u32;
+    let mut probes_seen = 0u32;
+    let mut acked = false;
+    let mut peer_quic = false;
+    let mut recv_errors = 0u32;
+    socket.send_to(&probe, peer_addr).await.ok();
+    probes_sent += 1;
+    let tm = Instant::now();
+    let deadline = tm + MAX_TIME;
+    let mut next_probe = tm + retry_interval;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!("UDP punch is timed out, {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed");
+            }
+            _ = tokio::time::sleep_until(next_probe) => {
+                socket.send_to(&probe, peer_addr).await.ok();
+                probes_sent += 1;
+                retry_interval = std::cmp::min(retry_interval.mul_f64(1.5), MAX_INTERVAL);
+                next_probe = Instant::now() + retry_interval;
+            }
+            res = socket.recv_from(&mut data) => match res {
+                Err(e) => {
+                    recv_errors += 1;
+                    if recv_errors == 1 {
+                        log::debug!("UDP punch recv error (treated as loss): {e}");
+                    }
+                    hbb_common::sleep(0.01).await;
+                }
+                Ok((n, from)) => {
+                    if !same_udp_peer(from, peer_addr) {
+                        continue;
+                    }
+                    let ack = punch_tid(&data[..n], &PUNCH_ACK);
+                    if ack == Some(tid ^ PUNCH_QUIC_ACK_XOR) {
+                        peer_quic = true;
+                        if !listen {
+                            log::debug!(
+                                "UDP punch confirmed QUIC in {:?}, {probes_sent} probes sent, {probes_seen} received",
+                                tm.elapsed()
+                            );
+                            return Ok(UdpPunchNegotiated {
+                                use_quic: true,
+                                first_packet: None,
+                            });
+                        }
+                        acked = true;
+                    } else if ack == Some(tid) {
+                        if !listen {
+                            log::debug!(
+                                "UDP punch confirmed legacy KCP in {:?}, {probes_sent} probes sent, {probes_seen} received",
+                                tm.elapsed()
+                            );
+                            return Ok(UdpPunchNegotiated {
+                                use_quic: false,
+                                first_packet: None,
+                            });
+                        }
+                        acked = true;
+                    } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
+                        probes_seen += 1;
+                        let reply_tid = if is_quic_punch_tid(peer_tid) {
+                            peer_quic = true;
+                            peer_tid ^ PUNCH_QUIC_ACK_XOR
+                        } else {
+                            peer_tid
+                        };
+                        socket
+                            .send_to(&punch_packet(&PUNCH_ACK, reply_tid), peer_addr)
+                            .await
+                            .ok();
+                    } else if ack.is_none() && n > 0 {
+                        let use_quic = peer_quic || is_quic_initial_packet(&data[..n]);
+                        log::debug!(
+                            "UDP punch confirmed by {n} bytes of peer data (quic={use_quic}) in {:?}, {probes_sent} probes sent",
+                            tm.elapsed()
+                        );
+                        return Ok(UdpPunchNegotiated {
+                            use_quic,
+                            first_packet: Some(bytes::BytesMut::from(&data[..n])),
+                        });
                     }
                 }
             }
@@ -3216,6 +3361,65 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(6),
             "the punch ran for {elapsed:?}; its deadline did not hold"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_udp_punch_negotiates_quic_between_new_peers() {
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+
+        let b_clone = b.clone();
+        let listener = tokio::spawn(async move {
+            punch_udp_negotiate(b_clone, a_addr, true).await.unwrap()
+        });
+        let conn_res = punch_udp_negotiate(a.clone(), b_addr, false).await.unwrap();
+        assert!(conn_res.use_quic);
+        assert!(conn_res.first_packet.is_none());
+
+        let mut fake_initial = vec![0u8; 1200];
+        fake_initial[0] = 0xc0;
+        fake_initial[4] = 1;
+        a.send_to(&fake_initial, b_addr).await.unwrap();
+
+        let listen_res = listener.await.unwrap();
+        assert!(listen_res.use_quic);
+        assert_eq!(listen_res.first_packet.unwrap().len(), 1200);
+    }
+
+    #[tokio::test]
+    async fn test_udp_punch_falls_back_to_kcp_against_legacy_peer_both_ways() {
+        // New connector -> legacy listener (`punch_udp`)
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        b.connect(a_addr).await.unwrap();
+        let b_clone = b.clone();
+        let legacy_listener = tokio::spawn(async move { punch_udp(b_clone, true).await.unwrap() });
+        let conn_res = punch_udp_negotiate(a.clone(), b_addr, false).await.unwrap();
+        assert!(!conn_res.use_quic);
+        a.send_to(b"legacy-kcp-syn-payload!!", b_addr).await.unwrap();
+        assert_eq!(
+            legacy_listener.await.unwrap().unwrap().as_ref(),
+            b"legacy-kcp-syn-payload!!"
+        );
+
+        // Legacy connector (`punch_udp`) -> new listener (`punch_udp_negotiate`)
+        let c = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let d = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (c_addr, d_addr) = (c.local_addr().unwrap(), d.local_addr().unwrap());
+        c.connect(d_addr).await.unwrap();
+        let d_clone = d.clone();
+        let new_listener =
+            tokio::spawn(async move { punch_udp_negotiate(d_clone, c_addr, true).await.unwrap() });
+        punch_udp(c.clone(), false).await.unwrap();
+        c.send(b"legacy-kcp-syn-payload!!").await.unwrap();
+        let listen_res = new_listener.await.unwrap();
+        assert!(!listen_res.use_quic);
+        assert_eq!(
+            listen_res.first_packet.unwrap().as_ref(),
+            b"legacy-kcp-syn-payload!!"
         );
     }
 

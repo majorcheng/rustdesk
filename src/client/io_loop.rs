@@ -332,9 +332,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.bulk_sink = Some(pump.sink);
                     self.bulk_events = Some(pump.events);
                 }
-                // The label set above can only say "Relay"; a relay leg that is muxing media
-                // datagrams runs over QUIC, and the session tab should name it that.
-                if !direct && media_path.is_some() {
+                // Any connection carrying media datagrams runs over QUIC, whether direct or
+                // relayed, and the session tab should name it that.
+                if media_path.is_some() {
                     self.handler.set_connection_type(is_secured, direct, "QUIC");
                 }
                 self.media_path = media_path.clone();

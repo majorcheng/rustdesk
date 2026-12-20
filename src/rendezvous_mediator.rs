@@ -1410,6 +1410,7 @@ fn get_direct_port() -> i32 {
 
 async fn direct_server(server: ServerPtr) {
     let mut listener = None;
+    let mut quic_endpoint: Option<quinn::Endpoint> = None;
     let mut port = 0;
     loop {
         let disabled = !option2bool(
@@ -1425,6 +1426,22 @@ async fn direct_server(server: ServerPtr) {
                         "Direct server listening on: {:?}",
                         listener.as_ref().map(|l| l.local_addr())
                     );
+                    match crate::quic_direct::listen_any(port as u16) {
+                        Ok(ep) => {
+                            log::info!(
+                                "Direct QUIC server listening on: {:?}",
+                                ep.local_addr()
+                            );
+                            quic_endpoint = Some(ep);
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "Failed to start direct QUIC server on port {}: {}",
+                                port,
+                                err
+                            );
+                        }
+                    }
                 }
                 Err(err) => {
                     // to-do: pass to ui
@@ -1446,29 +1463,73 @@ async fn direct_server(server: ServerPtr) {
             if disabled || port != get_direct_port() {
                 log::info!("Exit direct access listen");
                 listener = None;
+                if let Some(ep) = quic_endpoint.take() {
+                    ep.close(0u32.into(), b"direct server stopped");
+                }
                 continue;
             }
-            if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
-                stream.set_nodelay(true).ok();
-                log::info!("direct access from {}", addr);
-                let local_addr = stream
-                    .local_addr()
-                    .unwrap_or(Config::get_any_listen_addr(true));
-                let server = server.clone();
-                tokio::spawn(async move {
-                    allow_err!(
-                        crate::server::create_tcp_connection(
-                            server,
-                            hbb_common::Stream::from(stream, local_addr),
-                            addr,
-                            false,
-                            ConnectionMeta::default(), // Direct connections don't have server-side user context.
-                        )
-                        .await
-                    );
-                });
-            } else {
-                sleep(0.1).await;
+            tokio::select! {
+                res = l.accept() => {
+                    if let Ok((stream, addr)) = res {
+                        stream.set_nodelay(true).ok();
+                        log::info!("direct access from {}", addr);
+                        let local_addr = stream
+                            .local_addr()
+                            .unwrap_or(Config::get_any_listen_addr(true));
+                        let server = server.clone();
+                        tokio::spawn(async move {
+                            allow_err!(
+                                crate::server::create_tcp_connection(
+                                    server,
+                                    hbb_common::Stream::from(stream, local_addr),
+                                    addr,
+                                    false,
+                                    ConnectionMeta::default(), // Direct connections don't have server-side user context.
+                                )
+                                .await
+                            );
+                        });
+                    } else {
+                        sleep(0.1).await;
+                    }
+                }
+                incoming = async {
+                    match quic_endpoint.as_ref() {
+                        Some(ep) => ep.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(incoming) = incoming {
+                        let server = server.clone();
+                        tokio::spawn(async move {
+                            match crate::quic_direct::accept_incoming(
+                                incoming,
+                                None,
+                                Duration::from_millis(CONNECT_TIMEOUT),
+                            )
+                            .await
+                            {
+                                Ok((stream, addr, media)) => {
+                                    log::info!("direct QUIC access from {}", addr);
+                                    let mut meta = ConnectionMeta::default();
+                                    meta.quic = Some(media);
+                                    allow_err!(
+                                        crate::server::create_tcp_connection(
+                                            server, stream, addr, false, meta,
+                                        )
+                                        .await
+                                    );
+                                }
+                                Err(err) => {
+                                    log::debug!("Direct QUIC incoming rejected: {}", err);
+                                }
+                            }
+                        });
+                    } else {
+                        quic_endpoint = None;
+                    }
+                }
+                _ = sleep(1.) => {}
             }
         } else {
             sleep(1.).await;
@@ -1540,19 +1601,33 @@ async fn udp_nat_listen(
     let tm = Instant::now();
     let socket_cloned = socket.clone();
     let func = async {
-        socket.connect(peer_addr).await?;
-        let init_packet = crate::punch_udp(socket.clone(), true).await?;
-        let stream = crate::kcp_stream::KcpStream::accept(
-            socket,
-            Duration::from_millis(CONNECT_TIMEOUT as _),
-            init_packet,
-        )
-        .await?;
-        // The KCP session is up: from here it is a connection like any other and the connection
-        // layer's own limits apply to it, so the place goes back for the next punch.
-        drop(slot);
-        meta.is_kcp = true;
-        crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
+        let punched = crate::punch_udp_negotiate(socket.clone(), peer_addr, true).await?;
+        if punched.use_quic {
+            let (stream, media) = crate::quic_direct::accept_from_punched_udp(
+                socket,
+                peer_addr,
+                punched.first_packet,
+                Duration::from_millis(CONNECT_TIMEOUT as _),
+            )
+            .await?;
+            drop(slot);
+            meta.quic = Some(media);
+            crate::server::create_tcp_connection(server, stream, peer_addr_v4, true, meta).await?;
+        } else {
+            socket.connect(peer_addr).await?;
+            let stream = crate::kcp_stream::KcpStream::accept(
+                socket,
+                Duration::from_millis(CONNECT_TIMEOUT as _),
+                punched.first_packet,
+            )
+            .await?;
+            // The KCP session is up: from here it is a connection like any other and the connection
+            // layer's own limits apply to it, so the place goes back for the next punch.
+            drop(slot);
+            meta.is_kcp = true;
+            crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta)
+                .await?;
+        }
         Ok(())
     };
     func.await.map_err(|e: anyhow::Error| {

@@ -692,16 +692,22 @@ impl Connection<'_> {
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
         let mut video_seqs: HashMap<i32, u64> = HashMap::new();
         let mut _datagram_tx_holder = None;
-        let (_rx_media_unused, mut rx_message, _media_keepalive) =
-            match crate::relay_media::take_incoming(stream.local_addr()) {
-                Some((rx_media, rx_msg, path)) => (rx_media, rx_msg, Some(path)),
-                None => {
-                    let (tx_m, rx_m) = mpsc::channel(1);
-                    let (tx_msg, rx_msg) = mpsc::channel(1);
-                    _datagram_tx_holder = Some((tx_m, tx_msg));
-                    (rx_m, rx_msg, None)
-                }
-            };
+        let (_rx_media_unused, mut rx_message, _media_keepalive) = match quic
+            .as_ref()
+            .and_then(|path| {
+                path.take_receivers()
+                    .map(|(rx_media, rx_msg)| (rx_media, rx_msg, path.clone()))
+            })
+            .or_else(|| crate::relay_media::take_incoming(stream.local_addr()))
+        {
+            Some((rx_media, rx_msg, path)) => (rx_media, rx_msg, Some(path)),
+            None => {
+                let (tx_m, rx_m) = mpsc::channel(1);
+                let (tx_msg, rx_msg) = mpsc::channel(1);
+                _datagram_tx_holder = Some((tx_m, tx_msg));
+                (rx_m, rx_msg, None)
+            }
+        };
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;

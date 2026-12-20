@@ -116,6 +116,18 @@ fn unregister(key: SocketAddr) {
     }
 }
 
+/// Remove a registered incoming media entry and close its underlying QUIC connection.
+pub async fn unregister_and_close(key: SocketAddr) {
+    let path = INCOMING
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut()?.remove(&key))
+        .map(|(_, _, path)| path);
+    if let Some(path) = path {
+        path.close().await;
+    }
+}
+
 /// One second's QUIC transport path sample for congestion and adaptive FEC control.
 #[derive(Clone, Copy, Debug)]
 pub struct PathSample {
@@ -155,9 +167,17 @@ pub struct MediaPath {
     incoming: mpsc::Sender<Complete>,
     /// Whole messages waiting for the message loop, sent and received on this same channel.
     messages: mpsc::Sender<Vec<u8>>,
+    /// Receivers attached directly to `MediaPath` for server-side direct QUIC connections
+    /// where multiple clients share a single listener `SocketAddr`.
+    receivers: Mutex<Option<(mpsc::Receiver<Complete>, mpsc::Receiver<Vec<u8>>)>>,
 }
 
 impl MediaPath {
+    /// Take the direct-attached receivers once, used by server-side direct QUIC sessions.
+    pub fn take_receivers(&self) -> Option<(mpsc::Receiver<Complete>, mpsc::Receiver<Vec<u8>>)> {
+        self.receivers.lock().ok()?.take()
+    }
+
     /// The QUIC connection this path belongs to.
     pub fn transport(&self) -> &Arc<QuicRelayTransport> {
         &self.transport
@@ -338,11 +358,18 @@ impl MediaPath {
     }
 }
 
-/// Start the channel: answers probes from the peer, probes it in turn, and rebuilds the
-/// media frames it receives.
-pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPath> {
+fn spawn_inner(
+    transport: Arc<QuicRelayTransport>,
+    label: SocketAddr,
+    register_global: bool,
+) -> Arc<MediaPath> {
     let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
     let (messages_tx, messages_rx) = mpsc::channel(QUEUE_MESSAGES);
+    let (global_receivers, attached_receivers) = if register_global {
+        (Some((rx, messages_rx)), None)
+    } else {
+        (None, Some((rx, messages_rx)))
+    };
     let path = Arc::new(MediaPath {
         transport,
         mtu: AtomicUsize::new(0),
@@ -359,19 +386,36 @@ pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPa
         loss: Mutex::new(None),
         incoming: tx,
         messages: messages_tx,
+        receivers: Mutex::new(attached_receivers),
     });
     log::info!(
         "Media channel started for {}, local datagram size {:?}",
-        key,
+        label,
         path.transport.max_datagram_size()
     );
-    register(key, rx, messages_rx, path.clone());
+    if let Some((rx, messages_rx)) = global_receivers {
+        register(label, rx, messages_rx, path.clone());
+    }
     let task = path.clone();
     tokio::spawn(async move {
         run(task).await;
-        unregister(key);
+        if register_global {
+            unregister(label);
+        }
     });
     path
+}
+
+/// Start the channel: answers probes from the peer, probes it in turn, and rebuilds the
+/// media frames it receives.
+pub fn spawn(transport: Arc<QuicRelayTransport>, key: SocketAddr) -> Arc<MediaPath> {
+    spawn_inner(transport, key, true)
+}
+
+/// Start a server-side media channel whose receivers stay attached to `MediaPath` rather
+/// than the global `SocketAddr` table, avoiding key collisions on shared listener ports.
+pub fn spawn_unregistered(transport: Arc<QuicRelayTransport>, label: SocketAddr) -> Arc<MediaPath> {
+    spawn_inner(transport, label, false)
 }
 
 fn deliver_frames(path: &MediaPath, first_frame: &mut bool, frames: Vec<Complete>) {

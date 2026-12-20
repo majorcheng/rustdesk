@@ -187,7 +187,7 @@ async fn accept_connection_(
     server: ServerPtr,
     socket: Stream,
     secure: bool,
-    meta: ConnectionMeta,
+    mut meta: ConnectionMeta,
     slot: crate::rendezvous_mediator::PunchSlot,
 ) -> ResultType<()> {
     let local_addr = socket.local_addr();
@@ -196,20 +196,48 @@ async fn accept_connection_(
     // there is TIME_WAIT before socket really released, so sometimes we
     // see "Only one usage of each socket address is normally permitted" on windows sometimes,
     let listener = new_listener(local_addr, true).await?;
-    log::info!("Server listening on: {}", &listener.local_addr()?);
-    if let Ok((stream, addr)) = timeout(CONNECT_TIMEOUT, listener.accept()).await? {
-        // The peer is in: the place goes back before the session runs, as every punch's does.
-        drop(slot);
-        stream.set_nodelay(true).ok();
-        let stream_addr = stream.local_addr()?;
-        create_tcp_connection(
-            server,
-            Stream::from(stream, stream_addr),
-            addr,
-            secure,
-            meta,
-        )
-        .await?;
+    let listen_addr = listener.local_addr()?;
+    let quic_ep = match crate::quic_direct::listen_addr(listen_addr) {
+        Ok(ep) => Some(ep),
+        Err(err) => {
+            log::debug!("Direct QUIC intranet listen on {} skipped: {}", listen_addr, err);
+            None
+        }
+    };
+    log::info!("Server listening on: {}", &listen_addr);
+    let quic_fut = crate::quic_direct::accept_one_or_pending(
+        quic_ep,
+        std::time::Duration::from_millis(CONNECT_TIMEOUT),
+    );
+    let accepted = timeout(CONNECT_TIMEOUT, async {
+        tokio::select! {
+            res = listener.accept() => res.map(Some).map_err(hbb_common::anyhow::Error::from).map(|opt| (opt, None)),
+            quic = quic_fut => Ok((None, Some(quic))),
+        }
+    })
+    .await?;
+    match accepted? {
+        (None, Some((stream, addr, media))) => {
+            drop(listener);
+            drop(slot);
+            meta.quic = Some(media);
+            create_tcp_connection(server, stream, addr, secure, meta).await?;
+        }
+        (Some((stream, addr)), None) => {
+            // The peer is in: the place goes back before the session runs, as every punch's does.
+            drop(slot);
+            stream.set_nodelay(true).ok();
+            let stream_addr = stream.local_addr()?;
+            create_tcp_connection(
+                server,
+                Stream::from(stream, stream_addr),
+                addr,
+                secure,
+                meta,
+            )
+            .await?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -236,7 +264,7 @@ pub async fn create_tcp_connection(
         handshake = identity_handshake(
             &mut stream,
             secure,
-            crate::bulk_stream::supported(meta.quic.as_ref()),
+            meta.quic.as_ref(),
         ) => handshake?,
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
@@ -282,8 +310,9 @@ pub async fn create_tcp_connection(
 async fn identity_handshake(
     stream: &mut Stream,
     secure: bool,
-    peer_bulk: bool,
+    quic_path: Option<&std::sync::Arc<crate::relay_media::MediaPath>>,
 ) -> ResultType<Option<(secretbox::Key, bool)>> {
+    let peer_bulk = crate::bulk_stream::supported(quic_path);
     let mut negotiated = None;
     let (sk, pk) = Config::get_key_pair();
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
@@ -292,12 +321,15 @@ async fn identity_handshake(
         let sk = sign::SecretKey(sk_);
         let mut msg_out = Message::new();
         let (our_pk_b, our_sk_b) = box_::gen_keypair();
-        // On a WebRTC transport, bind our DTLS certificate fingerprint to our signed identity so
-        // the controller can verify the DTLS channel it negotiated actually terminates at us
-        // (not a rendezvous/relay that swapped the SDP fingerprint). Empty on other transports.
-        // Fail immediately on WebRTC if the local fingerprint is unavailable: signing "" would
-        // only make the client fail-closed after a wasted round-trip.
-        let dtls_fingerprint = stream.dtls_fingerprint(true).await.unwrap_or_default();
+        // Bind the WebRTC DTLS or Direct QUIC TLS certificate fingerprint to our signed identity
+        // so the controller verifies the encrypted channel actually terminates at us.
+        let dtls_fingerprint = match quic_path
+            .and_then(|p| p.transport().cert_fingerprint(true))
+            .map(str::to_owned)
+        {
+            Some(fp) => fp,
+            None => stream.dtls_fingerprint(true).await.unwrap_or_default(),
+        };
         if stream.is_webrtc() && dtls_fingerprint.is_empty() {
             bail!("WebRTC local DTLS fingerprint unavailable");
         }
