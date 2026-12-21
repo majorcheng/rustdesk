@@ -242,13 +242,13 @@ fn gen_avcodec_i444_bindings(fallback_includes: &[PathBuf]) {
     let mut b = bindgen::builder()
         .header(header.to_str().unwrap())
         .allowlist_type(
-            "^(AVCodec|AVCodecContext|AVPacket|AVFrame|AVBufferRef|AVHWDeviceContext|AVPixelFormat|AVHWDeviceType|AVColorSpace|AVColorRange)$",
+            "^(AVCodec|AVCodecContext|AVPacket|AVFrame|AVBufferRef|AVHWDeviceContext|AVHWFramesContext|AVPixelFormat|AVHWDeviceType|AVColorSpace|AVColorRange|AVColorPrimaries|AVColorTransferCharacteristic|AVPictureType|AVRational)$",
         )
-        .allowlist_var("^(AV_CODEC_FLAG_LOW_DELAY|FF_THREAD_SLICE)$")
+        .allowlist_var("^(AV_CODEC_FLAG_LOW_DELAY|AV_CODEC_FLAG2_LOCAL_HEADER|FF_THREAD_SLICE|AV_PKT_FLAG_KEY|AV_FRAME_FLAG_KEY)$")
         .allowlist_function(
-            "^(avcodec_find_decoder_by_name|avcodec_alloc_context3|avcodec_open2|avcodec_send_packet|avcodec_receive_frame|avcodec_free_context|av_packet_alloc|av_packet_free|av_packet_unref|av_frame_alloc|av_frame_free|av_frame_unref|av_hwdevice_ctx_create|av_hwframe_transfer_data|av_buffer_ref|av_buffer_unref)$",
+            "^(avcodec_find_decoder_by_name|avcodec_find_encoder_by_name|avcodec_alloc_context3|avcodec_open2|avcodec_send_packet|avcodec_receive_frame|avcodec_send_frame|avcodec_receive_packet|avcodec_free_context|av_packet_alloc|av_packet_free|av_packet_unref|av_frame_alloc|av_frame_free|av_frame_unref|av_frame_get_buffer|av_frame_make_writable|av_hwdevice_ctx_create|av_hwdevice_ctx_alloc|av_hwdevice_ctx_init|av_hwframe_ctx_alloc|av_hwframe_ctx_init|av_hwframe_get_buffer|av_hwframe_transfer_data|av_buffer_ref|av_buffer_unref|av_opt_set|av_opt_set_int)$",
         )
-        .rustified_enum("^(AVPixelFormat|AVHWDeviceType|AVColorSpace|AVColorRange)$")
+        .rustified_enum("^(AVPixelFormat|AVHWDeviceType|AVColorSpace|AVColorRange|AVColorPrimaries|AVColorTransferCharacteristic|AVPictureType)$")
         .trust_clang_mangling(false)
         .layout_tests(false)
         .generate_comments(false);

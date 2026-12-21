@@ -69,11 +69,10 @@ impl Default for Config {
             cursor: false,
             letterbox: true,
             throttle: 0.0,
-            // Four pool slots let the zero-copy VideoToolbox encoder retain the latest
-            // IOSurface for static-screen repeats without starving CGDisplayStream;
-            // `common::quartz::Capturer` still overwrites a single `Option<Frame>` slot,
-            // so capture queue latency remains zero extra frames.
-            queue_length: 4,
+            // Six pool slots keep CGDisplayStream supplied while Capture, the depth-1
+            // encode slot, and VideoToolbox's retained repeat surface all hold frames;
+            // each stage overwrites depth-1, so capture queue latency stays zero extra frames.
+            queue_length: 6,
         }
     }
 }

@@ -153,6 +153,21 @@ pub enum EncodingUpdate {
 impl Encoder {
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
         log::info!("new encoder: {config:?}, i444: {i444}");
+        #[cfg(feature = "hwcodec")]
+        if i444 {
+            if let Some(res) = super::hevc_i444_enc::HevcI444Encoder::try_new(&config) {
+                return match res {
+                    Ok(enc) => Ok(Encoder {
+                        codec: Box::new(enc),
+                    }),
+                    Err(e) => {
+                        log::warn!("new HevcI444Encoder failed: {e:?}, falling back to 4:2:0");
+                        super::hevc_i444_enc::disable_nvenc_i444();
+                        Encoder::new(config, false)
+                    }
+                };
+            }
+        }
         match config {
             EncoderCfg::VPX(_) => Ok(Encoder {
                 codec: Box::new(VpxEncoder::new(config, i444)?),
@@ -160,7 +175,6 @@ impl Encoder {
             EncoderCfg::AOM(_) => Ok(Encoder {
                 codec: Box::new(AomEncoder::new(config, i444)?),
             }),
-
             #[cfg(feature = "hwcodec")]
             EncoderCfg::HWRAM(_) => match HwRamEncoder::new(config, i444) {
                 Ok(hw) => Ok(Encoder {
@@ -303,6 +317,17 @@ impl Encoder {
             h265_i444_useable = crate::quartz::vt_encoder::VtEncoder::is_i444_available()
                 && decodings.iter().all(|(_, s)| s.i444.h265);
         }
+        #[cfg(feature = "hwcodec")]
+        if !h265_i444_useable && h265_useable && decodings.iter().all(|(_, s)| s.i444.h265) {
+            if let Some(ref name) = h265hw_encoding {
+                h265_i444_useable |= super::hevc_i444_enc::is_ram_i444_available(name);
+            }
+            #[cfg(all(windows, feature = "vram"))]
+            if !h265_i444_useable && h265vram_encoding {
+                let vram = VRamEncoder::available(CodecFormat::H265);
+                h265_i444_useable |= super::hevc_i444_enc::is_vram_i444_available(&vram);
+            }
+        }
         *USABLE_ENCODING.lock().unwrap() = Some(SupportedEncoding {
             vp8: vp8_useable,
             av1: av1_useable,
@@ -408,12 +433,21 @@ impl Encoder {
         #[cfg(feature = "hwcodec")]
         if enable_hwcodec_option() {
             encoding.h264 |= HwRamEncoder::try_get(CodecFormat::H264).is_some();
-            encoding.h265 |= HwRamEncoder::try_get(CodecFormat::H265).is_some();
+            let hw_h265 = HwRamEncoder::try_get(CodecFormat::H265);
+            encoding.h265 |= hw_h265.is_some();
+            if let (Some(i444), Some(hw)) = (encoding.i444.as_mut(), hw_h265) {
+                i444.h265 |= super::hevc_i444_enc::is_ram_i444_available(&hw.name);
+            }
         }
         #[cfg(feature = "vram")]
         if enable_vram_option(true) {
             encoding.h264 |= VRamEncoder::available(CodecFormat::H264).len() > 0;
-            encoding.h265 |= VRamEncoder::available(CodecFormat::H265).len() > 0;
+            let vram_h265 = VRamEncoder::available(CodecFormat::H265);
+            encoding.h265 |= vram_h265.len() > 0;
+            #[cfg(all(windows, feature = "hwcodec"))]
+            if let Some(i444) = encoding.i444.as_mut() {
+                i444.h265 |= super::hevc_i444_enc::is_vram_i444_available(&vram_h265);
+            }
         }
         #[cfg(target_os = "macos")]
         if enable_hwcodec_option() {
@@ -486,9 +520,23 @@ impl Encoder {
             },
             EncoderCfg::AOM(_) => decodings.iter().all(|d| d.1.i444.av1),
             #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => false,
+            EncoderCfg::HWRAM(hw) => {
+                super::hevc_i444_enc::is_ram_i444_available(&hw.name)
+                    && decodings.iter().all(|d| d.1.i444.h265)
+            }
             #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => false,
+            EncoderCfg::VRAM(vram) => {
+                #[cfg(all(windows, feature = "hwcodec"))]
+                {
+                    super::hevc_i444_enc::is_vram_feature_i444_available(&vram.feature)
+                        && decodings.iter().all(|d| d.1.i444.h265)
+                }
+                #[cfg(not(all(windows, feature = "hwcodec")))]
+                {
+                    let _ = vram;
+                    false
+                }
+            }
             #[cfg(target_os = "macos")]
             EncoderCfg::VT(vt) => {
                 vt.codec == CodecFormat::H265

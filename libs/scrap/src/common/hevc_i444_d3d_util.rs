@@ -11,12 +11,16 @@ use winapi::{
         dxgi::{
             CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_DESC1,
         },
+        dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM,
         guiddef::GUID,
         minwindef::{BOOL, HMODULE, TRUE},
         winerror::{DXGI_ERROR_NOT_FOUND, SUCCEEDED},
     },
     um::{
-        d3d11::{ID3D11Device, ID3D11Resource},
+        d3d11::{
+            ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, D3D11_BOX,
+            D3D11_TEXTURE2D_DESC,
+        },
         d3dcommon::ID3DBlob,
         libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryA},
         unknwnbase::IUnknown,
@@ -68,6 +72,25 @@ pub struct MiniAvCudaDeviceContext {
     pub cuda_ctx: *mut c_void,
     pub stream: *mut c_void,
     pub internal: *mut c_void,
+}
+
+#[repr(C)]
+pub struct MiniAvD3D11VADeviceContext {
+    pub device: *mut ID3D11Device,
+    pub device_context: *mut ID3D11DeviceContext,
+    pub video_device: *mut c_void,
+    pub video_context: *mut c_void,
+    pub lock: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub lock_ctx: *mut c_void,
+}
+
+#[repr(C)]
+pub struct MiniAvD3D11VAFramesContext {
+    pub texture: *mut ID3D11Texture2D,
+    pub bind_flags: u32,
+    pub misc_flags: u32,
+    pub texture_infos: *mut c_void,
 }
 
 #[repr(C)]
@@ -305,5 +328,93 @@ pub unsafe fn release_com<T: Interface>(ptr_slot: &mut *mut T) {
         let unk = (*ptr_slot) as *mut IUnknown;
         (*unk).Release();
         *ptr_slot = ptr::null_mut();
+    }
+}
+
+pub struct D3d11Context {
+    pub device: *mut ID3D11Device,
+    pub context: *mut ID3D11DeviceContext,
+}
+
+unsafe impl Send for D3d11Context {}
+
+impl Drop for D3d11Context {
+    fn drop(&mut self) {
+        unsafe {
+            release_com(&mut self.context);
+            release_com(&mut self.device);
+        }
+    }
+}
+
+impl D3d11Context {
+    pub fn retain(raw_dev: *mut ID3D11Device) -> ResultType<Self> {
+        if raw_dev.is_null() {
+            bail!("D3D11 context requires a valid ID3D11Device");
+        }
+        unsafe {
+            (*raw_dev).AddRef();
+            let mut raw_ctx: *mut ID3D11DeviceContext = ptr::null_mut();
+            (*raw_dev).GetImmediateContext(&mut raw_ctx);
+            if raw_ctx.is_null() {
+                (*raw_dev).Release();
+                bail!("ID3D11Device::GetImmediateContext returned null");
+            }
+            enable_multithread_protection(raw_dev);
+            Ok(Self {
+                device: raw_dev,
+                context: raw_ctx,
+            })
+        }
+    }
+
+    pub unsafe fn copy_bgra_region(
+        &self,
+        src_ptr: *mut c_void,
+        dst_tex: *mut ID3D11Texture2D,
+        dst_sub: u32,
+        width: usize,
+        height: usize,
+    ) -> ResultType<()> {
+        if src_ptr.is_null() {
+            bail!("null D3D11 capture texture");
+        }
+        if width == 0 || height == 0 {
+            bail!("invalid D3D11 capture dimensions: {}x{}", width, height);
+        }
+        let src_tex = src_ptr as *mut ID3D11Texture2D;
+        let mut src_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+        (*src_tex).GetDesc(&mut src_desc);
+        if src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            bail!("unsupported capture texture format: {}", src_desc.Format);
+        }
+        if (src_desc.Width as usize) < width || (src_desc.Height as usize) < height {
+            bail!(
+                "capture texture too small: {}x{} < {}x{}",
+                src_desc.Width,
+                src_desc.Height,
+                width,
+                height
+            );
+        }
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: width as u32,
+            bottom: height as u32,
+            back: 1,
+        };
+        (*self.context).CopySubresourceRegion(
+            dst_tex as *mut ID3D11Resource,
+            dst_sub,
+            0,
+            0,
+            0,
+            src_tex as *mut ID3D11Resource,
+            0,
+            &src_box,
+        );
+        Ok(())
     }
 }

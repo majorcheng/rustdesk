@@ -30,14 +30,7 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
-};
+use hbb_common::{anyhow::anyhow, config};
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
@@ -69,6 +62,7 @@ pub const OPTION_KEY_FRAME: &'static str = "key-frame";
 // never reports, e.g. when it runs a client too old to ask for one.
 const MAX_FRAMES_WITHOUT_KEY_FRAME: u32 = 600;
 
+mod encode_pipeline;
 mod static_refresh;
 
 #[cfg(windows)]
@@ -124,8 +118,8 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+type FrameFetchedNotifierSender = std::sync::mpsc::Sender<(i32, Option<Instant>)>;
+type FrameFetchedNotifierReceiver = Arc<Mutex<std::sync::mpsc::Receiver<(i32, Option<Instant>)>>>;
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
@@ -193,8 +187,21 @@ impl VideoFrameController {
         }
     }
 
+    fn receiver(&self) -> Option<FrameFetchedNotifierReceiver> {
+        FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .get(&self.display_idx)
+            .map(|notifier| notifier.1.clone())
+    }
+
     fn reset(&mut self) {
         self.send_conn_ids.clear();
+        if let Some(receiver) = self.receiver() {
+            if let Ok(receiver_guard) = receiver.lock() {
+                while receiver_guard.try_recv().is_ok() {}
+            }
+        }
     }
 
     fn set_send(&mut self, tm: Instant, conn_ids: HashSet<i32>) {
@@ -208,48 +215,27 @@ impl VideoFrameController {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
             return;
         }
-
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
-        let receiver = {
-            match FRAME_FETCHED_NOTIFIERS
-                .lock()
-                .unwrap()
-                .get(&self.display_idx)
-            {
-                Some(notifier) => notifier.1.clone(),
-                None => {
-                    return;
-                }
-            }
+        let Some(receiver) = self.receiver() else {
+            return;
         };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
+        let Ok(receiver_guard) = receiver.lock() else {
+            return;
+        };
+        let mut on_recv = |(id, instant): (i32, Option<Instant>)| {
+            if let Some(tm) = instant {
+                log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
             }
-            Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
-            Ok(None) => {
-                // this branch would never be reached
-            }
+            fetched_conn_ids.insert(id);
+        };
+        if let Ok(item) = receiver_guard.recv_timeout(Duration::from_millis(timeout_millis)) {
+            on_recv(item);
         }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
+        while let Ok(item) = receiver_guard.try_recv() {
+            on_recv(item);
         }
     }
 }
@@ -310,8 +296,8 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         .unwrap()
         .entry(idx)
         .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
+            let (tx, rx) = std::sync::mpsc::channel();
+            (tx, Arc::new(Mutex::new(rx)))
         });
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
@@ -656,7 +642,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
-    let mut quality = video_qos.ratio();
+    let quality = video_qos.ratio();
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
@@ -724,8 +710,6 @@ fn run(vs: VideoService) -> ResultType<()> {
         sp.set_option_bool(OPTION_KEY_FRAME, false);
     }
 
-    let mut frame_controller = VideoFrameController::new(display_idx);
-
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
@@ -737,377 +721,255 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     #[cfg(target_os = "linux")]
     let mut would_block_count = 0u32;
-    let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
-    let mut repeat_encode_counter = 0;
-    let repeat_encode_max = 10;
-    let mut encode_fail_counter = 0;
-    let mut first_frame = true;
-    // Set once the encoder emits its first packet; until then it may legitimately return nothing.
-    let mut encoder_warmed_up = false;
-    let mut frames_since_key_frame = 0u32;
     let capture_width = c.width;
     let capture_height = c.height;
-    let mut static_refresh = static_refresh::StaticRefresh::new(
-        vs.source,
-        codec_format,
-        &encoder_cfg,
-        &sp,
-        &recorder,
+    let worker_params = encode_pipeline::WorkerParams {
+        source: vs.source,
         display_idx,
-        capture_width,
-        capture_height,
-    );
-    let (mut second_instant, mut send_counter) = (Instant::now(), 0);
-
-    while sp.ok() {
-        #[cfg(windows)]
-        check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
-        check_qos(
-            &mut encoder,
-            &mut quality,
-            &mut spf,
-            client_record,
-            &mut send_counter,
-            &mut second_instant,
-            &sp.name(),
-        )?;
-        let mut key_frame_requested = false;
-        if sp.is_option_true(OPTION_KEY_FRAME) {
-            sp.set_option_bool(OPTION_KEY_FRAME, false);
-            key_frame_requested = encoder.request_key_frame();
-            if !key_frame_requested {
-                sp.set_option_bool(OPTION_REFRESH, true);
-            }
-            frames_since_key_frame = 0;
-        } else if frames_since_key_frame >= MAX_FRAMES_WITHOUT_KEY_FRAME {
-            frames_since_key_frame = 0;
-            if !encoder.request_key_frame() {
-                sp.set_option_bool(OPTION_REFRESH, true);
-            }
-        } else {
-            frames_since_key_frame += 1;
-        }
-        // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
-        // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
-        // one that never does is still switched away from by max_fail_times in handle_one_frame.
-        if sp.is_option_true(OPTION_REFRESH)
-            && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
-        {
-            if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
-            }
-            log::info!("switch to refresh");
-            bail!("SWITCH");
-        }
-        if codec_format != Encoder::negotiated_codec() {
-            log::info!(
-                "switch due to codec changed, {:?} -> {:?}",
-                codec_format,
-                Encoder::negotiated_codec()
-            );
-            bail!("SWITCH");
-        }
-        #[cfg(windows)]
-        if last_portable_service_running != crate::portable_service::client::running() {
-            log::info!("switch due to portable service running changed");
-            bail!("SWITCH");
-        }
-        if Encoder::use_i444(&encoder_cfg) != use_i444 {
-            log::info!("switch due to i444 changed");
-            bail!("SWITCH");
-        }
+        sp: &sp,
+        encoder,
+        encoder_cfg: &encoder_cfg,
+        codec_format,
+        recorder,
+        quality,
+        spf,
+        client_record,
+        width: capture_width,
+        height: capture_height,
         #[cfg(all(windows, feature = "vram"))]
-        if c.is_gdi() && encoder.input_texture() {
-            log::info!("changed to gdi when using vram");
-            VRamEncoder::set_fallback_gdi(sp.name(), true);
-            bail!("SWITCH");
-        }
-        if vs.source.is_monitor() {
-            check_privacy_mode_changed(&sp, display_idx, &c)?;
-        }
-        #[cfg(windows)]
-        {
-            if crate::platform::windows::desktop_changed()
-                && !crate::portable_service::client::running()
+        d3d_device: c.device(),
+    };
+
+    encode_pipeline::with_encoder_worker(worker_params, |pipeline| {
+        while sp.ok() {
+            pipeline.slot.take_error()?;
+            #[cfg(windows)]
+            check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
+            spf = VIDEO_QOS.lock().unwrap().spf();
+            let key_frame_requested = sp.is_option_true(OPTION_KEY_FRAME);
+            if key_frame_requested {
+                sp.set_option_bool(OPTION_KEY_FRAME, false);
+            }
+            // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
+            // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
+            // one that never does is still switched away from by max_fail_times in handle_one_frame.
+            if sp.is_option_true(OPTION_REFRESH)
+                && refresh_allowed(
+                    pipeline.slot.unfed.load(std::sync::atomic::Ordering::Acquire),
+                    pipeline.slot.warmed_up.load(std::sync::atomic::Ordering::Acquire),
+                    pipeline.latency_free,
+                )
             {
-                bail!("Desktop changed");
-            }
-        }
-        let now = time::Instant::now();
-        if vs.source.is_monitor() && last_check_displays.elapsed().as_millis() > 1000 {
-            last_check_displays = now;
-            // This check may be redundant, but it is better to be safe.
-            // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
-            try_broadcast_display_changed(&sp, display_idx, &c, false)?;
-        }
-
-        frame_controller.reset();
-
-        let time = now - start;
-        let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
-            Ok(frame) => {
-                repeat_encode_counter = 0;
-                if frame.valid() {
-                    let screenshot_key = (vs.source, display_idx);
-                    let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
-                    if let Some(mut screenshot) = screenshot {
-                        let restore_vram = screenshot.restore_vram;
-                        let (msg, w, h, data) = match &frame {
-                            scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
-                                Ok(rgba) => ("".to_owned(), f.width(), f.height(), rgba),
-                                Err(e) => {
-                                    let serr = e.to_string();
-                                    log::error!(
-                                        "Failed to convert the pix format into rgba, {}",
-                                        &serr
-                                    );
-                                    (format!("Convert pixfmt: {}", serr), 0, 0, vec![])
-                                }
-                            },
-                            scrap::Frame::Texture(_) => {
-                                if restore_vram {
-                                    // Already set one time, just ignore to break infinite loop.
-                                    // Though it's unreachable, this branch is kept to avoid infinite loop.
-                                    (
-                                        "Please change codec and try again.".to_owned(),
-                                        0,
-                                        0,
-                                        vec![],
-                                    )
-                                } else {
-                                    #[cfg(all(windows, feature = "vram"))]
-                                    VRamEncoder::set_not_use(sp.name(), true);
-                                    screenshot.restore_vram = true;
-                                    SCREENSHOTS
-                                        .lock()
-                                        .unwrap()
-                                        .insert(screenshot_key, screenshot);
-                                    _raii.try_vram = false;
-                                    bail!("SWITCH");
-                                }
-                            }
-                        };
-                        std::thread::spawn(move || {
-                            handle_screenshot(screenshot, msg, w, h, data);
-                        });
-                        if restore_vram {
-                            bail!("SWITCH");
-                        }
-                    }
-
-                    #[cfg(target_os = "macos")]
-                    let frame = if encoder.use_iosurface() {
-                        match &frame {
-                            scrap::Frame::PixelBuffer(pb) => match pb.iosurface() {
-                                Some(surface) => EncodeInput::Iosurface(surface),
-                                None => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
-                            },
-                            _ => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
-                        }
-                    } else {
-                        frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?
-                    };
-                    #[cfg(not(target_os = "macos"))]
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    static_refresh.on_frame(&frame);
-                    let result = handle_one_frame(
-                        display_idx,
-                        &sp,
-                        frame,
-                        ms,
-                        &mut encoder,
-                        recorder.clone(),
-                        &mut encode_fail_counter,
-                        &mut first_frame,
-                        &mut encoder_warmed_up,
-                        capture_width,
-                        capture_height,
-                    )?;
-                    static_refresh.on_frame_encoded(&result);
-                    frame_controller.set_send(now, result.send_conn_ids);
-                    send_counter += 1;
-                }
-                #[cfg(windows)]
-                {
-                    #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
-                        VRamEncoder::set_fallback_gdi(sp.name(), false);
-                    }
-                    try_gdi = 0;
-                }
-                Ok(())
-            }
-            Err(err) => Err(err),
-        };
-
-        match res {
-            Err(ref e) if e.kind() == WouldBlock => {
-                #[cfg(windows)]
-                if dxgi_recovery_started
-                    .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
-                    .unwrap_or(true)
-                {
-                    if try_gdi > 0 && !c.is_gdi() {
-                        if try_gdi > 3 {
-                            c.set_gdi();
-                            try_gdi = 0;
-                            log::info!("No image, fall back to gdi");
-                        }
-                        try_gdi += 1;
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    would_block_count += 1;
-                    if !is_x11() {
-                        if would_block_count >= 100 {
-                            // to-do: Unknown reason for WouldBlock 100 times (seconds = 100 * 1 / fps)
-                            // https://github.com/rustdesk/rustdesk/blob/63e6b2f8ab51743e77a151e2b7ff18816f5fa2fb/libs/scrap/src/common/wayland.rs#L81
-                            //
-                            // Do not reset the capturer for now, as it will cause the prompt to show every few minutes.
-                            // https://github.com/rustdesk/rustdesk/issues/4276
-                            //
-                            // super::wayland::clear();
-                            // bail!("Wayland capturer none 100 times, try restart capture");
-                        }
-                    }
-                }
-                // A static screen gives no new frame to carry the requested key frame. Re-encode
-                // the last one, as a refresh would capture it again; textures leave none to reuse.
-                if key_frame_requested {
-                    #[cfg(target_os = "macos")]
-                    let repeat_iosurface = encoder.use_iosurface() && !first_frame;
-                    #[cfg(not(target_os = "macos"))]
-                    let repeat_iosurface = false;
-                    if yuv.is_empty() && !repeat_iosurface {
-                        sp.set_option_bool(OPTION_REFRESH, true);
-                    } else {
-                        #[cfg(target_os = "macos")]
-                        let repeat_input = if yuv.is_empty() {
-                            EncodeInput::Repeat
-                        } else {
-                            EncodeInput::YUV(&yuv)
-                        };
-                        #[cfg(not(target_os = "macos"))]
-                        let repeat_input = EncodeInput::YUV(&yuv);
-                        let result = handle_one_frame(
-                            display_idx,
-                            &sp,
-                            repeat_input,
-                            ms,
-                            &mut encoder,
-                            recorder.clone(),
-                            &mut encode_fail_counter,
-                            &mut first_frame,
-                            &mut encoder_warmed_up,
-                            capture_width,
-                            capture_height,
-                        )?;
-                        static_refresh.on_frame_encoded(&result);
-                        frame_controller.set_send(now, result.send_conn_ids);
-                        send_counter += 1;
-                    }
-                }
-                if !encoder.latency_free() && yuv.len() > 0 {
-                    // yun.len() > 0 means the frame is not texture.
-                    if repeat_encode_counter < repeat_encode_max {
-                        repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
-                            display_idx,
-                            &sp,
-                            EncodeInput::YUV(&yuv),
-                            ms,
-                            &mut encoder,
-                            recorder.clone(),
-                            &mut encode_fail_counter,
-                            &mut first_frame,
-                            &mut encoder_warmed_up,
-                            capture_width,
-                            capture_height,
-                        )?
-                        .send_conn_ids;
-                        static_refresh.on_encoded(!send_conn_ids.is_empty());
-                        frame_controller.set_send(now, send_conn_ids);
-                        send_counter += 1;
-                    }
-                }
-                static_refresh.try_encode(
-                    &yuv,
-                    spf,
-                    quality,
-                    now,
-                    ms,
-                    &mut encoder,
-                    &mut frame_controller,
-                )?;
-            }
-            Err(err) => {
-                #[cfg(windows)]
-                // The display-change check can restart capture before error handling below.
-                let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
-                    dxgi_recovery_state.lock().unwrap().next_attempt()
-                } else {
-                    None
-                };
-                // This check may be redundant, but it is better to be safe.
-                // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
                 if vs.source.is_monitor() {
-                    try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                    let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
                 }
-
-                #[cfg(windows)]
-                if !c.is_gdi() {
-                    if err.kind() == ConnectionReset {
-                        if let Some(attempt) = recovery_attempt {
-                            log::debug!(
-                                "dxgi access lost, restart capture: attempt {attempt}, error: {err:?}"
-                            );
-                            bail!("SWITCH");
-                        }
-                        log::warn!(
-                            "dxgi access lost after {DXGI_RECOVERY_LIMIT} restarts in {} seconds, fall back to gdi: {err:?}",
-                            DXGI_RECOVERY_WINDOW.as_secs()
-                        );
-                        dxgi_recovery_state.lock().unwrap().take_fallback_pending();
-                    }
-                    c.set_gdi();
-                    log::info!("dxgi error, fall back to gdi: {:?}", err);
-                    continue;
-                }
-                return Err(err.into());
+                log::info!("switch to refresh");
+                bail!("SWITCH");
             }
-            _ => {
-                #[cfg(target_os = "linux")]
-                {
-                    would_block_count = 0;
-                }
+            if codec_format != Encoder::negotiated_codec() {
+                log::info!(
+                    "switch due to codec changed, {:?} -> {:?}",
+                    codec_format,
+                    Encoder::negotiated_codec()
+                );
+                bail!("SWITCH");
             }
-        }
-
-        let mut fetched_conn_ids = HashSet::new();
-        let timeout_millis = 3_000u64;
-        let wait_begin = Instant::now();
-        while wait_begin.elapsed().as_millis() < timeout_millis as _ {
+            #[cfg(windows)]
+            if last_portable_service_running != crate::portable_service::client::running() {
+                log::info!("switch due to portable service running changed");
+                bail!("SWITCH");
+            }
+            if Encoder::use_i444(&encoder_cfg) != use_i444 {
+                log::info!("switch due to i444 changed");
+                bail!("SWITCH");
+            }
+            #[cfg(all(windows, feature = "vram"))]
+            if c.is_gdi() && pipeline.input_texture {
+                log::info!("changed to gdi when using vram");
+                VRamEncoder::set_fallback_gdi(sp.name(), true);
+                bail!("SWITCH");
+            }
             if vs.source.is_monitor() {
                 check_privacy_mode_changed(&sp, display_idx, &c)?;
             }
-            frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
-            // break if all connections have received current frame
-            if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
-                break;
+            #[cfg(windows)]
+            {
+                if crate::platform::windows::desktop_changed()
+                    && !crate::portable_service::client::running()
+                {
+                    bail!("Desktop changed");
+                }
+            }
+            let now = time::Instant::now();
+            if vs.source.is_monitor() && last_check_displays.elapsed().as_millis() > 1000 {
+                last_check_displays = now;
+                // This check may be redundant, but it is better to be safe.
+                // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
+                try_broadcast_display_changed(&sp, display_idx, &c, false)?;
+            }
+
+            let time = now - start;
+            let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+            let res = match c.frame(spf) {
+                Ok(frame) => {
+                    if frame.valid() {
+                        let screenshot_key = (vs.source, display_idx);
+                        let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
+                        if let Some(mut screenshot) = screenshot {
+                            let restore_vram = screenshot.restore_vram;
+                            let (msg, w, h, data) = match &frame {
+                                scrap::Frame::PixelBuffer(f) => match get_rgba_from_pixelbuf(f) {
+                                    Ok(rgba) => ("".to_owned(), f.width(), f.height(), rgba),
+                                    Err(e) => {
+                                        let serr = e.to_string();
+                                        log::error!(
+                                            "Failed to convert the pix format into rgba, {}",
+                                            &serr
+                                        );
+                                        (format!("Convert pixfmt: {}", serr), 0, 0, vec![])
+                                    }
+                                },
+                                scrap::Frame::Texture(_) => {
+                                    if restore_vram {
+                                        // Already set one time, just ignore to break infinite loop.
+                                        // Though it's unreachable, this branch is kept to avoid infinite loop.
+                                        (
+                                            "Please change codec and try again.".to_owned(),
+                                            0,
+                                            0,
+                                            vec![],
+                                        )
+                                    } else {
+                                        #[cfg(all(windows, feature = "vram"))]
+                                        VRamEncoder::set_not_use(sp.name(), true);
+                                        screenshot.restore_vram = true;
+                                        SCREENSHOTS
+                                            .lock()
+                                            .unwrap()
+                                            .insert(screenshot_key, screenshot);
+                                        _raii.try_vram = false;
+                                        bail!("SWITCH");
+                                    }
+                                }
+                            };
+                            std::thread::spawn(move || {
+                                handle_screenshot(screenshot, msg, w, h, data);
+                            });
+                            if restore_vram {
+                                bail!("SWITCH");
+                            }
+                        }
+
+                        pipeline.submit_captured_frame(
+                            frame,
+                            now,
+                            ms,
+                            key_frame_requested,
+                            &mut mid_data,
+                        )?;
+                    } else if key_frame_requested {
+                        pipeline.slot.record_key_frame();
+                    }
+                    #[cfg(windows)]
+                    {
+                        #[cfg(feature = "vram")]
+                        if try_gdi == 1 && !c.is_gdi() {
+                            VRamEncoder::set_fallback_gdi(sp.name(), false);
+                        }
+                        try_gdi = 0;
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            };
+
+            match res {
+                Err(ref e) if e.kind() == WouldBlock => {
+                    #[cfg(windows)]
+                    if dxgi_recovery_started
+                        .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
+                        .unwrap_or(true)
+                    {
+                        if try_gdi > 0 && !c.is_gdi() {
+                            if try_gdi > 3 {
+                                c.set_gdi();
+                                try_gdi = 0;
+                                log::info!("No image, fall back to gdi");
+                            }
+                            try_gdi += 1;
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        would_block_count += 1;
+                        if !is_x11() {
+                            if would_block_count >= 100 {
+                                // to-do: Unknown reason for WouldBlock 100 times (seconds = 100 * 1 / fps)
+                                // https://github.com/rustdesk/rustdesk/blob/63e6b2f8ab51743e77a151e2b7ff18816f5fa2fb/libs/scrap/src/common/wayland.rs#L81
+                                //
+                                // Do not reset the capturer for now, as it will cause the prompt to show every few minutes.
+                                // https://github.com/rustdesk/rustdesk/issues/4276
+                                //
+                                // super::wayland::clear();
+                                // bail!("Wayland capturer none 100 times, try restart capture");
+                            }
+                        }
+                    }
+                    pipeline.notify_idle(now, ms, key_frame_requested)?;
+                }
+                Err(err) => {
+                    #[cfg(windows)]
+                    // The display-change check can restart capture before error handling below.
+                    let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
+                        dxgi_recovery_state.lock().unwrap().next_attempt()
+                    } else {
+                        None
+                    };
+                    // This check may be redundant, but it is better to be safe.
+                    // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
+                    if vs.source.is_monitor() {
+                        try_broadcast_display_changed(&sp, display_idx, &c, true)?;
+                    }
+
+                    #[cfg(windows)]
+                    if !c.is_gdi() {
+                        if err.kind() == ConnectionReset {
+                            if let Some(attempt) = recovery_attempt {
+                                log::debug!(
+                                    "dxgi access lost, restart capture: attempt {attempt}, error: {err:?}"
+                                );
+                                bail!("SWITCH");
+                            }
+                            log::warn!(
+                                "dxgi access lost after {DXGI_RECOVERY_LIMIT} restarts in {} seconds, fall back to gdi: {err:?}",
+                                DXGI_RECOVERY_WINDOW.as_secs()
+                            );
+                            dxgi_recovery_state.lock().unwrap().take_fallback_pending();
+                        }
+                        c.set_gdi();
+                        log::info!("dxgi error, fall back to gdi: {:?}", err);
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+                _ => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        would_block_count = 0;
+                    }
+                }
+            }
+
+            let elapsed = now.elapsed();
+            // may need to enable frame(timeout)
+            log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
+            if elapsed < spf {
+                std::thread::sleep(spf - elapsed);
             }
         }
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
-
-        let elapsed = now.elapsed();
-        // may need to enable frame(timeout)
-        log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
-        }
-    }
+        Ok(())
+    })?;
 
     Ok(())
 }

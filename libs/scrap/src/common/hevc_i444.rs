@@ -22,7 +22,7 @@ use crate::{
     non_camel_case_types,
     non_snake_case
 )]
-mod avcodec_ffi {
+pub(super) mod avcodec_ffi {
     include!(concat!(env!("OUT_DIR"), "/avcodec_i444_ffi.rs"));
 }
 

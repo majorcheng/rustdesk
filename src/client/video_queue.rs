@@ -41,7 +41,6 @@ struct VideoFifoState {
     fifo: VecDeque<FifoEntry>,
     last_seq: u64,
     pending_reliable: BTreeMap<u64, (VideoFrame, Instant)>,
-    pending_since: Option<Instant>,
 }
 
 /// Unified per-display FIFO queue aligning reliable-stream keyframes and QUIC datagram deltas.
@@ -79,7 +78,6 @@ impl VideoFifo {
         }
         if media_gap == 0 && state.last_seq > 0 && seq > state.last_seq + 1 && !is_key {
             state.pending_reliable.insert(seq, (vf, now));
-            state.pending_since.get_or_insert(now);
             state.expire_pending_locked(now, &mut outcome);
             return outcome;
         }
@@ -87,7 +85,7 @@ impl VideoFifo {
         state.last_seq = seq;
         state.pending_reliable.retain(|&s, _| s > seq);
         state.push_ready(vf, is_key, gap_before, &mut outcome);
-        state.drain_pending_contiguous(now, &mut outcome);
+        state.drain_pending_contiguous(&mut outcome);
         state.expire_pending_locked(now, &mut outcome);
         outcome
     }
@@ -179,17 +177,17 @@ impl VideoFifoState {
         outcome.ready_pushed += 1;
     }
 
-    fn drain_pending_contiguous(&mut self, now: Instant, outcome: &mut PushOutcome) {
+    fn drain_pending_contiguous(&mut self, outcome: &mut PushOutcome) {
         while let Some((vf, _)) = self.pending_reliable.remove(&(self.last_seq + 1)) {
             self.last_seq += 1;
             self.push_ready(vf, false, false, outcome);
         }
-        self.pending_since = (!self.pending_reliable.is_empty()).then_some(now);
     }
 
     fn expire_pending_locked(&mut self, now: Instant, outcome: &mut PushOutcome) {
         while let Some(&first_seq) = self.pending_reliable.keys().next() {
-            let timed_out = self.pending_since.map_or(false, |t| {
+            let oldest_arrival = self.pending_reliable.values().map(|(_, t)| *t).min();
+            let timed_out = oldest_arrival.map_or(false, |t| {
                 now.saturating_duration_since(t) >= RELIABLE_GAP_WAIT
             });
             let too_many = self.pending_reliable.len() > MAX_PENDING_RELIABLE;
@@ -201,7 +199,7 @@ impl VideoFifoState {
             };
             self.last_seq = first_seq;
             self.push_ready(vf, false, true, outcome);
-            self.drain_pending_contiguous(now, outcome);
+            self.drain_pending_contiguous(outcome);
         }
     }
 }
@@ -452,5 +450,44 @@ mod tests {
         assert_eq!(decoded, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(presented, vec![8]);
         assert!(fifo.has_entries());
+    }
+
+    #[test]
+    fn multiple_non_adjacent_gaps_expire_by_arrival_time() {
+        let fifo = VideoFifo::new();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        assert_eq!(fifo.push_frame(make_frame(9), false, 0, t0).ready_pushed, 1);
+        let _ = fifo.pop_entry();
+
+        // Two simultaneous gaps (missing 10 and 13) expire in one RELIABLE_GAP_WAIT window.
+        assert_eq!(fifo.push_frame(make_frame(11), false, 0, t0 + ms(2)).ready_pushed, 0);
+        assert_eq!(fifo.push_frame(make_frame(12), false, 0, t0 + ms(4)).ready_pushed, 0);
+        assert_eq!(fifo.push_frame(make_frame(14), false, 0, t0 + ms(6)).ready_pushed, 0);
+        assert_eq!(fifo.expire_pending(t0 + ms(127)).ready_pushed, 3);
+        assert!(!fifo.has_pending_reliable());
+
+        let mut popped = Vec::new();
+        while let Some(FifoEntry::Frame { vf, gap_before, .. }) = fifo.pop_entry() {
+            popped.push((vf.seq, gap_before));
+        }
+        assert_eq!(popped, vec![(11, true), (12, false), (14, true)]);
+
+        // A later second gap keeps its own arrival timestamp instead of resetting to now.
+        assert_eq!(fifo.push_frame(make_frame(16), false, 0, t0 + ms(200)).ready_pushed, 0);
+        assert_eq!(fifo.push_frame(make_frame(18), false, 0, t0 + ms(280)).ready_pushed, 0);
+        assert_eq!(fifo.expire_pending(t0 + ms(325)).ready_pushed, 1);
+        assert!(fifo.has_pending_reliable());
+        assert!(matches!(
+            fifo.pop_entry(),
+            Some(FifoEntry::Frame { vf, gap_before: true, .. }) if vf.seq == 16
+        ));
+        assert_eq!(fifo.expire_pending(t0 + ms(400)).ready_pushed, 1);
+        assert!(!fifo.has_pending_reliable());
+        assert!(matches!(
+            fifo.pop_entry(),
+            Some(FifoEntry::Frame { vf, gap_before: true, .. }) if vf.seq == 18
+        ));
     }
 }

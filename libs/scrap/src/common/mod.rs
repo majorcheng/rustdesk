@@ -40,8 +40,11 @@ cfg_if! {
 
 pub mod codec;
 pub mod convert;
+pub mod frame_pool;
 #[cfg(feature = "hwcodec")]
 pub(crate) mod hevc_i444;
+#[cfg(feature = "hwcodec")]
+pub(crate) mod hevc_i444_enc;
 #[cfg(all(windows, feature = "vram"))]
 mod hevc_i444_d3d_util;
 #[cfg(all(windows, feature = "vram"))]

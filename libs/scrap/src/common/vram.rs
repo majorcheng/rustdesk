@@ -178,6 +178,15 @@ impl EncoderApi for VRamEncoder {
         Ok(())
     }
 
+    fn set_fps(&mut self, fps: u32) {
+        let fps = fps as i32;
+        if fps > 0 && self.ctx.d.framerate != fps {
+            if self.encoder.set_framerate(fps).is_ok() {
+                self.ctx.d.framerate = fps;
+            }
+        }
+    }
+
     fn bitrate(&self) -> u32 {
         self.bitrate
     }
