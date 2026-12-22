@@ -347,7 +347,7 @@ enum MessageInput {
     BlockOff,
 }
 
-#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Hash, Eq, PartialEq)]
 pub struct SessionKey {
     peer_id: String,
     name: String,
@@ -2295,6 +2295,14 @@ impl Connection<'_> {
         if !self.check_trusted_device().await {
             return false;
         }
+        #[cfg(not(target_os = "ios"))]
+        if self.is_remote()
+            && privacy_mode::is_in_privacy_mode()
+            && (!self.privacy_mode || self.conn_audit_primary_auth == ConnAuditPrimaryAuth::Click)
+        {
+            self.check_privacy_mode_on().await;
+            return false;
+        }
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
@@ -2615,6 +2623,10 @@ impl Connection<'_> {
         if !self.enroll_trusted_device(&mut res).await {
             return false;
         }
+        #[cfg(not(target_os = "ios"))]
+        if self.is_remote() && sub_service {
+            privacy_mode::take_over_privacy_mode(self.inner.id());
+        }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
@@ -2796,6 +2808,11 @@ impl Connection<'_> {
         self.clipboard_enabled()
             && self.file_transfer_enabled()
             && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y"
+    }
+
+    #[inline]
+    fn should_start_cm(&self, authorized: bool) -> bool {
+        authorized || !(self.is_remote() && privacy_mode::is_in_privacy_mode())
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
@@ -3418,11 +3435,7 @@ impl Connection<'_> {
                     let (addr, _is_rdp) = Self::normalize_port_forward_target(&mut pf);
                     self.port_forward_address = addr;
                 }
-                _ => {
-                    if !self.check_privacy_mode_on().await {
-                        return false;
-                    }
-                }
+                _ => {}
             }
 
             self.stream.set_send_timeout(
@@ -3488,6 +3501,9 @@ impl Connection<'_> {
             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
             {
+                if self.is_remote() && !self.check_privacy_mode_on().await {
+                    return false;
+                }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
                     if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
@@ -3507,7 +3523,9 @@ impl Connection<'_> {
                 if !self.send_logon_response_and_keep_alive().await {
                     return false;
                 }
-                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
+                if self.should_start_cm(self.authorized) {
+                    self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
+                }
             } else if lr.password.is_empty() {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
@@ -3516,7 +3534,9 @@ impl Connection<'_> {
                         return keep_alive;
                     }
                 }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
+                if self.should_start_cm(false) {
+                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                }
             } else {
                 let (failure, res) = self.check_failure(0).await;
                 if !res {
@@ -3527,7 +3547,9 @@ impl Connection<'_> {
                     self.check_update_temporary_password(false);
                     self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                         .await;
-                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                    if self.should_start_cm(false) {
+                        self.try_start_cm(lr.my_id, lr.my_name, false);
+                    }
                 } else {
                     self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
                     if !self.begin_trusted_device().await {
@@ -3536,7 +3558,9 @@ impl Connection<'_> {
                     if !self.send_logon_response_and_keep_alive().await {
                         return false;
                     }
-                    self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+                    if self.should_start_cm(self.authorized) {
+                        self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+                    }
                 }
             }
         } else if let Some(message::Union::Auth2fa(tfa)) = msg.union {

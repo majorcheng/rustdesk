@@ -11,7 +11,10 @@ use hbb_common::{
     ResultType,
 };
 use std::{
-    sync::{mpsc, Once},
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        mpsc, Arc, Once,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -183,6 +186,7 @@ pub struct PrivacyModeImpl {
 }
 
 struct Worker {
+    owner: Arc<AtomicI32>,
     stop: oneshot::Sender<()>,
     thread: JoinHandle<()>,
 }
@@ -232,10 +236,16 @@ impl PrivacyMode for PrivacyModeImpl {
         self.stop_worker();
         let (started_tx, started_rx) = mpsc::channel();
         let (stop, stop_rx) = oneshot::channel();
+        let owner = Arc::new(AtomicI32::new(conn_id));
+        let worker_owner = owner.clone();
         let thread = thread::Builder::new()
             .name("privacy-mode".to_owned())
-            .spawn(move || run(conn_id, started_tx, stop_rx))?;
-        self.worker = Some(Worker { stop, thread });
+            .spawn(move || run(worker_owner, started_tx, stop_rx))?;
+        self.worker = Some(Worker {
+            owner,
+            stop,
+            thread,
+        });
         match started_rx.recv_timeout(TURN_ON_TIMEOUT) {
             Ok(Ok(())) => {
                 self.conn_id = conn_id;
@@ -271,6 +281,15 @@ impl PrivacyMode for PrivacyModeImpl {
         }
     }
 
+    fn transfer_owner(&mut self, new_conn_id: i32) {
+        if let Some(worker) = self.worker.as_ref() {
+            if !worker.thread.is_finished() && self.conn_id != INVALID_PRIVACY_MODE_CONN_ID {
+                self.conn_id = new_conn_id;
+                worker.owner.store(new_conn_id, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn get_impl_key(&self) -> &str {
         &self.impl_key
     }
@@ -283,7 +302,11 @@ impl Drop for PrivacyModeImpl {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn run(owner: i32, started: mpsc::Sender<ResultType<()>>, mut stop: oneshot::Receiver<()>) {
+async fn run(
+    owner: Arc<AtomicI32>,
+    started: mpsc::Sender<ResultType<()>>,
+    mut stop: oneshot::Receiver<()>,
+) {
     let (mut input, mut blackout) = match start().await {
         Ok(on) => on,
         Err(err) => {
@@ -310,7 +333,7 @@ async fn run(owner: i32, started: mpsc::Sender<ResultType<()>>, mut stop: onesho
     drop(input);
     if let Some(reason) = lost {
         hbb_common::throttled_log!(LOG_INTERVAL, error, "Privacy mode turned off: {}", reason);
-        notify_lost(owner);
+        notify_lost(owner.load(Ordering::SeqCst));
     }
 }
 

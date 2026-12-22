@@ -64,6 +64,8 @@ pub trait PrivacyMode: Sync + Send {
 
     fn pre_conn_id(&self) -> i32;
 
+    fn transfer_owner(&mut self, new_conn_id: i32);
+
     fn get_impl_key(&self) -> &str;
 
     #[cfg(windows)]
@@ -397,14 +399,9 @@ fn turn_on_privacy_sync(
 }
 
 #[cfg(not(target_os = "ios"))]
-pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
+fn close_other_remote_connections_locked(owner_id: i32) {
     use crate::server::{AuthConnType, AUTHED_CONNS};
 
-    let privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
-    // Ownership can change while the caller validates the capturer.
-    if privacy_mode_lock.as_ref().map(|mode| mode.pre_conn_id()) != Some(owner_id) {
-        return;
-    }
     for connection in AUTHED_CONNS.lock().unwrap().iter() {
         if connection.conn_type != AuthConnType::Remote || connection.conn_id == owner_id {
             continue;
@@ -417,6 +414,36 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
             );
         }
     }
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
+    let privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    // Ownership can change while the caller validates the capturer.
+    if privacy_mode_lock.as_ref().map(|mode| mode.pre_conn_id()) != Some(owner_id) {
+        return;
+    }
+    close_other_remote_connections_locked(owner_id);
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn take_over_privacy_mode(new_conn_id: i32) -> bool {
+    let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    let Some(privacy_mode) = privacy_mode_lock.as_mut() else {
+        return false;
+    };
+    let pre_conn_id = privacy_mode.pre_conn_id();
+    if pre_conn_id == INVALID_PRIVACY_MODE_CONN_ID || pre_conn_id == new_conn_id {
+        return false;
+    }
+    privacy_mode.transfer_owner(new_conn_id);
+    hbb_common::log::info!(
+        "Privacy mode ownership transferred from connection #{} to #{}",
+        pre_conn_id,
+        new_conn_id
+    );
+    close_other_remote_connections_locked(new_conn_id);
+    true
 }
 
 #[inline]
@@ -567,4 +594,154 @@ pub fn is_in_privacy_mode() -> bool {
         .as_ref()
         .map(|pm| pm.pre_conn_id() != INVALID_PRIVACY_MODE_CONN_ID)
         .unwrap_or(false)
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+mod tests {
+    use super::*;
+    use crate::server::{AuthConnType, AuthedConn, SessionKey, AUTHED_CONNS};
+    use hbb_common::tokio::sync::mpsc;
+
+    static TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    struct FakePrivacyMode {
+        conn_id: i32,
+    }
+
+    impl FakePrivacyMode {
+        fn new(conn_id: i32) -> Self {
+            Self { conn_id }
+        }
+    }
+
+    impl PrivacyMode for FakePrivacyMode {
+        fn is_async_privacy_mode(&self) -> bool {
+            false
+        }
+
+        fn init(&self) -> ResultType<()> {
+            Ok(())
+        }
+
+        fn clear(&mut self) {
+            self.conn_id = INVALID_PRIVACY_MODE_CONN_ID;
+        }
+
+        fn turn_on_privacy(&mut self, conn_id: i32) -> ResultType<bool> {
+            if self.check_on_conn_id(conn_id)? {
+                return Ok(true);
+            }
+            self.conn_id = conn_id;
+            Ok(true)
+        }
+
+        fn turn_off_privacy(
+            &mut self,
+            conn_id: i32,
+            _state: Option<PrivacyModeState>,
+        ) -> ResultType<()> {
+            self.check_off_conn_id(conn_id)?;
+            self.conn_id = INVALID_PRIVACY_MODE_CONN_ID;
+            Ok(())
+        }
+
+        fn pre_conn_id(&self) -> i32 {
+            self.conn_id
+        }
+
+        fn transfer_owner(&mut self, new_conn_id: i32) {
+            if self.conn_id != INVALID_PRIVACY_MODE_CONN_ID {
+                self.conn_id = new_conn_id;
+            }
+        }
+
+        fn get_impl_key(&self) -> &str {
+            "fake_privacy_mode"
+        }
+    }
+
+    struct StateRestore {
+        prev_mode: Option<Box<dyn PrivacyMode>>,
+        added_conn_ids: Vec<i32>,
+    }
+
+    impl Drop for StateRestore {
+        fn drop(&mut self) {
+            *PRIVACY_MODE.lock().unwrap() = self.prev_mode.take();
+            AUTHED_CONNS
+                .lock()
+                .unwrap()
+                .retain(|c| !self.added_conn_ids.contains(&c.conn_id));
+        }
+    }
+
+    fn push_authed_conn(
+        conn_id: i32,
+        conn_type: AuthConnType,
+    ) -> mpsc::UnboundedReceiver<crate::ipc::Data> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        AUTHED_CONNS.lock().unwrap().push(AuthedConn {
+            conn_id,
+            conn_type,
+            session_key: SessionKey::default(),
+            sender: tx,
+            printer: false,
+        });
+        rx
+    }
+
+    #[test]
+    fn take_over_transfers_owner_and_closes_previous_remote_connection() {
+        let _lock = TEST_GUARD.lock().unwrap();
+        let prev_mode = PRIVACY_MODE
+            .lock()
+            .unwrap()
+            .replace(Box::new(FakePrivacyMode::new(101)));
+        let mut rx_old = push_authed_conn(101, AuthConnType::Remote);
+        let mut rx_new = push_authed_conn(102, AuthConnType::Remote);
+        let mut rx_term = push_authed_conn(103, AuthConnType::Terminal);
+        let _restore = StateRestore {
+            prev_mode,
+            added_conn_ids: vec![101, 102, 103],
+        };
+
+        assert!(take_over_privacy_mode(102));
+        assert_eq!(get_privacy_mode_conn_id(), Some(102));
+        assert!(matches!(rx_old.try_recv(), Ok(crate::ipc::Data::Close)));
+        assert!(rx_new.try_recv().is_err());
+        assert!(rx_term.try_recv().is_err());
+
+        // Old owner exiting must not turn off the transferred privacy mode.
+        assert!(turn_off_privacy(101, None).unwrap().is_err());
+        assert!(is_in_privacy_mode());
+
+        // New owner disconnecting turns off privacy mode cleanly.
+        assert!(turn_off_privacy(102, None).unwrap().is_ok());
+        assert!(!is_in_privacy_mode());
+    }
+
+    #[test]
+    fn take_over_noop_when_inactive_or_same_owner() {
+        let _lock = TEST_GUARD.lock().unwrap();
+        let prev_mode = PRIVACY_MODE
+            .lock()
+            .unwrap()
+            .replace(Box::new(FakePrivacyMode::new(INVALID_PRIVACY_MODE_CONN_ID)));
+        let mut rx_other = push_authed_conn(201, AuthConnType::Remote);
+        let _restore = StateRestore {
+            prev_mode,
+            added_conn_ids: vec![201],
+        };
+
+        assert!(!take_over_privacy_mode(202));
+        assert_eq!(get_privacy_mode_conn_id(), Some(INVALID_PRIVACY_MODE_CONN_ID));
+        assert!(rx_other.try_recv().is_err());
+
+        PRIVACY_MODE
+            .lock()
+            .unwrap()
+            .replace(Box::new(FakePrivacyMode::new(201)));
+        assert!(!take_over_privacy_mode(201));
+        assert!(rx_other.try_recv().is_err());
+    }
 }
