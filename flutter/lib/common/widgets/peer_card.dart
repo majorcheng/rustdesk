@@ -1615,3 +1615,34 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       isTcpTunneling: isTcpTunneling,
       isRDP: isRDP);
 }
+
+Future<void> showPeerTabContextMenu({
+  required BuildContext context,
+  required Offset position,
+  required Peer peer,
+  required PeerTabIndex tab,
+  EdgeInsets? menuPadding,
+}) async {
+  final card = switch (tab) {
+    PeerTabIndex.recent => RecentPeerCard(peer: peer, menuPadding: menuPadding),
+    PeerTabIndex.fav => FavoritePeerCard(peer: peer, menuPadding: menuPadding),
+    PeerTabIndex.lan =>
+      DiscoveredPeerCard(peer: peer, menuPadding: menuPadding),
+    PeerTabIndex.ab =>
+      AddressBookPeerCard(peer: peer, menuPadding: menuPadding),
+    PeerTabIndex.group => MyGroupPeerCard(peer: peer, menuPadding: menuPadding),
+  };
+  final items = await card._buildPopupMenuEntry(context);
+  if (!context.mounted) return;
+  await mod_menu.showMenu(
+    context: context,
+    position: RelativeRect.fromLTRB(
+      position.dx,
+      position.dy,
+      position.dx,
+      position.dy,
+    ),
+    items: items,
+    elevation: 8,
+  );
+}

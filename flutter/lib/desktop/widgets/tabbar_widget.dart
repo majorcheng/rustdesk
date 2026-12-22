@@ -10,6 +10,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/pages/view_camera_page.dart';
+import 'package:flutter_hbb/desktop/widgets/desktop_uu_theme.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -1474,28 +1475,28 @@ class TabbarTheme extends ThemeExtension<TabbarTheme> {
       required this.selectedTabBackgroundColor});
 
   static const light = TabbarTheme(
-      selectedTabIconColor: MyTheme.accent,
-      unSelectedTabIconColor: Color.fromARGB(255, 162, 203, 241),
-      selectedTextColor: Colors.black,
-      unSelectedTextColor: Color.fromARGB(255, 112, 112, 112),
-      selectedIconColor: Color.fromARGB(255, 26, 26, 26),
-      unSelectedIconColor: Color.fromARGB(255, 96, 96, 96),
-      dividerColor: Color.fromARGB(255, 238, 238, 238),
-      hoverColor: Colors.white54,
+      selectedTabIconColor: DesktopUUColors.accent,
+      unSelectedTabIconColor: Color(0xFF9FBCEB),
+      selectedTextColor: Color(0xFF18181A),
+      unSelectedTextColor: Color(0xFF5F656D),
+      selectedIconColor: Color(0xFF18181A),
+      unSelectedIconColor: Color(0xFF5F656D),
+      dividerColor: Color(0xFFE1E5EA),
+      hoverColor: Color(0xFFE7ECF0),
       closeHoverColor: Colors.white,
-      selectedTabBackgroundColor: Colors.white54);
+      selectedTabBackgroundColor: Color(0xFFE0E5EA));
 
   static const dark = TabbarTheme(
-      selectedTabIconColor: MyTheme.accent,
-      unSelectedTabIconColor: Color.fromARGB(255, 30, 65, 98),
-      selectedTextColor: Colors.white,
-      unSelectedTextColor: Color.fromARGB(255, 192, 192, 192),
-      selectedIconColor: Color.fromARGB(255, 192, 192, 192),
-      unSelectedIconColor: Color.fromARGB(255, 255, 255, 255),
-      dividerColor: Color.fromARGB(255, 64, 64, 64),
-      hoverColor: Colors.black26,
-      closeHoverColor: Colors.black,
-      selectedTabBackgroundColor: Colors.black26);
+      selectedTabIconColor: DesktopUUColors.accent,
+      unSelectedTabIconColor: Color(0xFF3E6399),
+      selectedTextColor: Color(0xFFF2F4F8),
+      unSelectedTextColor: Color(0xFF9BA2B0),
+      selectedIconColor: Color(0xFFF2F4F8),
+      unSelectedIconColor: Color(0xFF9BA2B0),
+      dividerColor: Color(0xFF2A2F3B),
+      hoverColor: Color(0xFF202532),
+      closeHoverColor: Color(0xFF282E3D),
+      selectedTabBackgroundColor: Color(0xFF282E3D));
 
   @override
   ThemeExtension<TabbarTheme> copyWith({

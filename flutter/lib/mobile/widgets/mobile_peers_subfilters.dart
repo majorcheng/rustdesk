@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -7,7 +9,105 @@ import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
+import 'mobile_peer_search.dart';
 import 'mobile_uu_theme.dart';
+
+/// Merged [Listenable] covering all 5 peer source models.
+Listenable allPeerModelsListenable() => Listenable.merge([
+      gFFI.recentPeersModel,
+      gFFI.favoritePeersModel,
+      gFFI.lanPeersModel,
+      gFFI.abModel.peersModel,
+      gFFI.groupModel.peersModel,
+    ]);
+
+/// Converts a [Peer] to a [MobilePeerSearchItem] preserving tab provenance.
+MobilePeerSearchItem<(Peer, PeerTabIndex)> peerToTaggedSearchItem(
+  Peer peer,
+  PeerTabIndex tab, {
+  String? sourceLabel,
+}) {
+  return MobilePeerSearchItem<(Peer, PeerTabIndex)>(
+    payload: (peer, tab),
+    id: peer.id,
+    formattedId: formatID(peer.id),
+    alias: peer.alias,
+    hostname: peer.hostname,
+    username: peer.username,
+    platform: peer.platform,
+    note: peerTabShowNote(tab) ? peer.note : '',
+    tags: peer.tags.map((e) => e.toString()).toList(growable: false),
+    online: peer.online,
+    sourceLabel: sourceLabel,
+  );
+}
+
+/// Aggregates and deduplicates devices across all enabled peer tabs.
+List<MobilePeerSearchItem<(Peer, PeerTabIndex)>> collectAllTabPeerItems(
+  PeerTabModel model, {
+  Iterable<Peer> extraPeers = const [],
+}) {
+  final all = <MobilePeerSearchItem<(Peer, PeerTabIndex)>>[];
+  void addAll(List<Peer> list, PeerTabIndex tab) {
+    if (!model.isEnabled[tab.index]) return;
+    final label = model.tabTooltip(tab.index);
+    for (final p in list) {
+      all.add(peerToTaggedSearchItem(p, tab, sourceLabel: label));
+    }
+  }
+
+  addAll(gFFI.favoritePeersModel.peers, PeerTabIndex.fav);
+  addAll(gFFI.recentPeersModel.peers, PeerTabIndex.recent);
+  addAll(gFFI.lanPeersModel.peers, PeerTabIndex.lan);
+  addAll(gFFI.abModel.allPeers(), PeerTabIndex.ab);
+  addAll(gFFI.groupModel.peers, PeerTabIndex.group);
+  for (final p in extraPeers) {
+    all.add(peerToTaggedSearchItem(p, PeerTabIndex.recent));
+  }
+  return mergeUniqueMobilePeerItems(all);
+}
+
+/// Toggles favorite status for [peerId] and returns the new favorite state.
+Future<bool> togglePeerFavorite(String peerId) async {
+  final favs = (await bind.mainGetFav()).toList();
+  final nowFav = !favs.contains(peerId);
+  if (nowFav) {
+    favs.add(peerId);
+  } else {
+    favs.remove(peerId);
+  }
+  await bind.mainStoreFav(favs: favs);
+  bind.mainLoadFavPeers();
+  showToast(translate('Successful'));
+  return nowFav;
+}
+
+/// Opens the rename dialog for [peer] and persists the alias across models.
+Future<void> renamePeerWithDialog(
+  Peer peer,
+  PeerTabIndex tab,
+  ValueChanged<String> onRenamed,
+) async {
+  final oldName = await bind.mainGetPeerOption(id: peer.id, key: 'alias');
+  renameDialog(
+    oldName: oldName,
+    onSubmit: (newName) async {
+      if (newName == oldName) return;
+      if (tab == PeerTabIndex.ab) {
+        await gFFI.abModel.changeAlias(id: peer.id, alias: newName);
+      }
+      await bind.mainSetPeerAlias(id: peer.id, alias: newName);
+      if (tab != PeerTabIndex.ab) {
+        bind.mainLoadRecentPeers();
+        bind.mainLoadFavPeers();
+        bind.mainLoadLanPeers();
+        showToast(translate('Successful'));
+      }
+      peer.alias = newName;
+      onRenamed(newName);
+    },
+  );
+}
 
 /// Refreshes backend data for the selected mobile category tab.
 Future<void> mobileRefreshPeerTab(int tabIndex, {required bool force}) async {
@@ -104,11 +204,13 @@ void _sortMobilePeers(List<Peer> peers, String sortedBy) {
 class MobilePeersSubFilters extends StatelessWidget {
   final int currentTab;
   final VoidCallback onFilterChanged;
+  final Widget? abLeading;
 
   const MobilePeersSubFilters({
     super.key,
     required this.currentTab,
     required this.onFilterChanged,
+    this.abLeading,
   });
 
   @override
@@ -128,34 +230,40 @@ class MobilePeersSubFilters extends StatelessWidget {
       if (!gFFI.userModel.isLogin) return const SizedBox.shrink();
       final tags = gFFI.abModel.currentAbTags;
       final selected = gFFI.abModel.selectedTags;
-      if (tags.isEmpty) return const SizedBox.shrink();
+      if (abLeading == null && tags.isEmpty) return const SizedBox.shrink();
       return Padding(
         padding: const EdgeInsets.only(bottom: 6),
         child: SizedBox(
           height: 30,
-          child: ListView.separated(
+          child: ListView(
             scrollDirection: Axis.horizontal,
-            itemCount: tags.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 6),
-            itemBuilder: (context, index) {
-              final tag = tags[index];
-              final active = selected.contains(tag);
-              final dotColor = gFFI.abModel.getCurrentAbTagColor(tag);
-              return _filterChip(
-                colors: colors,
-                label: tag,
-                active: active,
-                dotColor: dotColor,
-                onTap: () {
-                  if (active) {
-                    selected.remove(tag);
-                  } else {
-                    selected.add(tag);
-                  }
-                  onFilterChanged();
-                },
-              );
-            },
+            children: [
+              if (abLeading != null) ...[
+                abLeading!,
+                if (tags.isNotEmpty) const SizedBox(width: 8),
+              ],
+              ...tags.map((tag) {
+                final active = selected.contains(tag);
+                final dotColor = gFFI.abModel.getCurrentAbTagColor(tag);
+                return Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: _filterChip(
+                    colors: colors,
+                    label: tag,
+                    active: active,
+                    dotColor: dotColor,
+                    onTap: () {
+                      if (active) {
+                        selected.remove(tag);
+                      } else {
+                        selected.add(tag);
+                      }
+                      onFilterChanged();
+                    },
+                  ),
+                );
+              }),
+            ],
           ),
         ),
       );
