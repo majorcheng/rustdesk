@@ -3,7 +3,8 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:get/get.dart';
-import 'package:toggle_switch/toggle_switch.dart';
+
+import 'mobile_uu_theme.dart';
 
 class GestureIcons {
   static const String _family = 'gestureicons';
@@ -94,13 +95,12 @@ class _GestureHelpState extends State<GestureHelp> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      ToggleSwitch(
-                        initialLabelIndex: _selectedIndex,
+                      MobileSegmentedSwitch(
+                        selectedIndex: _selectedIndex,
                         activeFgColor: Colors.white,
                         inactiveFgColor: Colors.white60,
-                        activeBgColor: [MyTheme.accent],
+                        activeBgColor: MyTheme.accent,
                         inactiveBgColor: Theme.of(context).hintColor,
-                        totalSwitches: 2,
                         minWidth: 150,
                         fontSize: 15,
                         iconSize: 18,
@@ -112,7 +112,7 @@ class _GestureHelpState extends State<GestureHelp> {
                         onToggle: (index) {
                           setState(() {
                             if (_selectedIndex != index) {
-                              _selectedIndex = index ?? 0;
+                              _selectedIndex = index;
                               _touchMode = index == 0 ? false : true;
                               widget.onTouchModeChange(_touchMode);
                               // Exit relative mouse mode when switching to touch mode

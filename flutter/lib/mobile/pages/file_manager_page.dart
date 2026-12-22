@@ -5,9 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:get/get.dart';
-import 'package:toggle_switch/toggle_switch.dart';
 
 import '../../common.dart';
+import '../widgets/mobile_uu_theme.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
 import '../../utils/android_documents.dart';
@@ -322,16 +322,15 @@ class _FileManagerPageState extends State<FileManagerPage> {
                 onPressed: () => clientClose(gFFI.sessionId, gFFI)),
           ]),
           centerTitle: true,
-          title: ToggleSwitch(
-            initialLabelIndex: showLocal ? 0 : 1,
-            activeBgColor: [MyTheme.idColor],
+          title: MobileSegmentedSwitch(
+            selectedIndex: showLocal ? 0 : 1,
+            activeBgColor: MyTheme.idColor,
             inactiveBgColor: Theme.of(context).brightness == Brightness.light
                 ? MyTheme.grayBg
-                : null,
+                : const Color(0xFF2B2E38),
             inactiveFgColor: Theme.of(context).brightness == Brightness.light
                 ? Colors.black54
-                : null,
-            totalSwitches: 2,
+                : Colors.white70,
             minWidth: 100,
             fontSize: 15,
             iconSize: 18,

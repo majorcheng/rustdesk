@@ -7,6 +7,7 @@ import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
+import '../widgets/mobile_uu_theme.dart';
 import 'connection_page.dart';
 
 abstract class PageShape extends Widget {
@@ -61,34 +62,61 @@ class HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
-    return WillPopScope(
-        onWillPop: () async {
-          if (_selectedIndex != 0) {
-            setState(() {
-              _selectedIndex = 0;
-            });
-          } else {
-            return true;
-          }
-          return false;
-        },
-        child: Scaffold(
-          // backgroundColor: MyTheme.grayBg,
-          appBar: AppBar(
-            centerTitle: true,
-            title: appTitle(),
-            actions: _pages.elementAt(_selectedIndex).appBarActions,
+    final colors = MobileUUColors.of(context);
+    final currentPage = _pages.elementAt(_selectedIndex);
+    final isConnectionTab = currentPage is ConnectionPage;
+
+    return PopScope(
+      canPop: _selectedIndex == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selectedIndex != 0) {
+          setState(() {
+            _selectedIndex = 0;
+          });
+        }
+      },
+      child: Scaffold(
+        backgroundColor: colors.scaffoldBg,
+        appBar: isConnectionTab
+            ? null
+            : AppBar(
+                elevation: 0,
+                scrolledUnderElevation: 0,
+                backgroundColor: colors.scaffoldBg,
+                foregroundColor: colors.textPrimary,
+                centerTitle: false,
+                title: appTitle(),
+                titleTextStyle: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  color: colors.textPrimary,
+                ),
+                actions: currentPage.appBarActions,
+              ),
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            color: colors.navBarBg,
+            border: Border(
+              top: BorderSide(color: colors.divider, width: 0.8),
+            ),
           ),
-          bottomNavigationBar: BottomNavigationBar(
+          child: BottomNavigationBar(
             key: navigationBarKey,
+            elevation: 0,
+            backgroundColor: Colors.transparent,
             items: _pages
-                .map((page) =>
-                    BottomNavigationBarItem(icon: page.icon, label: page.title))
+                .map((page) => BottomNavigationBarItem(
+                      icon: page.icon,
+                      label: page.title,
+                    ))
                 .toList(),
             currentIndex: _selectedIndex,
             type: BottomNavigationBarType.fixed,
-            selectedItemColor: MyTheme.accent, //
-            unselectedItemColor: MyTheme.darkGray,
+            selectedItemColor: MobileUUColors.accent,
+            unselectedItemColor: colors.textTertiary,
+            selectedFontSize: 11.5,
+            unselectedFontSize: 11.5,
+            selectedLabelStyle: const TextStyle(fontWeight: FontWeight.w600),
             onTap: (index) => setState(() {
               // close chat overlay when go chat page
               if (_selectedIndex != index) {
@@ -102,8 +130,10 @@ class HomePageState extends State<HomePage> {
               }
             }),
           ),
-          body: _pages.elementAt(_selectedIndex),
-        ));
+        ),
+        body: currentPage,
+      ),
+    );
   }
 
   Widget appTitle() {

@@ -8,6 +8,8 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
+import 'package:flutter_hbb/mobile/widgets/mobile_control_center.dart';
+import 'package:flutter_hbb/mobile/widgets/mobile_key_bar.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
 import 'package:flutter_svg/svg.dart';
@@ -91,6 +93,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Timer? _timer;
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
+  bool? _landscapeLocked;
   String _value = '';
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
@@ -212,6 +215,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
     gFFI.dialogManager.dismissAll();
+    if (_landscapeLocked != null) {
+      await SystemChrome.setPreferredOrientations([]);
+    }
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
     WakelockManager.disable(_uniqueKey);
@@ -482,6 +488,52 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
+  void _hideSoftKeyboard() {
+    setState(() {
+      _showEdit = false;
+    });
+    gFFI.invokeMethod("enable_soft_keyboard", false);
+    _mobileFocusNode.unfocus();
+    _physicalFocusNode.requestFocus();
+  }
+
+  void _toggleSoftKeyboard() {
+    final visible = keyboardVisibilityController.isVisible && _showEdit;
+    if (visible) {
+      _hideSoftKeyboard();
+    } else {
+      openKeyboard();
+    }
+  }
+
+  void _toggleScreenOrientation() {
+    final size = MediaQuery.of(context).size;
+    final currentlyLandscape = size.width > size.height;
+    final nextLandscape = !(_landscapeLocked ?? currentlyLandscape);
+    setState(() => _landscapeLocked = nextLandscape);
+    SystemChrome.setPreferredOrientations(nextLandscape
+        ? const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ]
+        : const [
+            DeviceOrientation.portraitUp,
+            DeviceOrientation.portraitDown,
+          ]);
+  }
+
+  Future<void> _openChatFromControlCenter() async {
+    if (isAndroid) {
+      final isSupportVoiceCall =
+          await gFFI.invokeMethod("get_value", "KEY_IS_SUPPORT_VOICE_CALL");
+      if (isSupportVoiceCall == true) {
+        showChatOptions(widget.id);
+        return;
+      }
+    }
+    onPressedTextChat(widget.id);
+  }
+
   Widget _bottomWidget() => _showGestureHelp
       ? getGestureHelp()
       : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
@@ -492,7 +544,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
-    final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    final showActionButton =
+        isWebDesktop && (!_showBar || keyboardIsVisible || _showGestureHelp);
 
     return WillPopScope(
       onWillPop: () async {
@@ -539,7 +592,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                           gFFI.ffiModel.tryShowAndroidActionsOverlay();
                           return Offstage();
                         }(),
-                  _bottomWidget(),
+                  isWebDesktop ? _bottomWidget() : const SizedBox.shrink(),
                   gFFI.ffiModel.pi.isSet.isFalse
                       ? emptyOverlay(MyTheme.canvasColor)
                       : Offstage(),
@@ -713,26 +766,47 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       !gFFI.canvasModel.cursorEmbedded &&
       !gFFI.inputModel.relativeMouseMode.value;
 
-  // The key bar sits above the canvas, outside its gesture region: a touch on the bar must not
-  // also reach the canvas recognizers, which would send it to the remote as a mouse event.
+  // The key bar and mobile control center sit above the canvas, outside its gesture region:
+  // a touch on them must not also reach the canvas recognizers as a remote mouse event.
   // The cursor and the touch-mode virtual mouse stay above the bar, as they were inside the canvas
   // stack. The mouse-mode virtual mouse stays inside the region: see getBodyForMobile.
-  Widget withKeyHelpTools(Widget body) => Stack(children: [
-        Positioned.fill(child: body),
-        Obx(() {
-          final chatKeyboardRequested =
-              gFFI.chatModel.softKeyboardRequested.value;
-          return KeyHelpTools(
-              keyboardIsVisible: keyboardVisibilityController.isVisible &&
-                  (_showEdit || chatKeyboardRequested),
-              showGestureHelp: _showGestureHelp);
-        }),
-        if (showCursorPaint) CursorPaint(widget.id),
-        if (gFFI.ffiModel.touchMode)
-          FloatingMouse(
-            ffi: gFFI,
-          ),
-      ]);
+  Widget withKeyHelpTools(Widget body) {
+    final keyboardIsVisible =
+        keyboardVisibilityController.isVisible && _showEdit;
+    final size = MediaQuery.of(context).size;
+    final isLandscapeNow = _landscapeLocked ?? (size.width > size.height);
+
+    return Stack(children: [
+      Positioned.fill(child: body),
+      Obx(() {
+        final chatKeyboardRequested =
+            gFFI.chatModel.softKeyboardRequested.value;
+        final visible = keyboardVisibilityController.isVisible &&
+            (_showEdit || chatKeyboardRequested);
+        return MobileKeyBar(
+          keyboardIsVisible: visible,
+          forceOpen: _showGestureHelp,
+          onToggleSoftKeyboard: _toggleSoftKeyboard,
+          onHideKeyboard: _hideSoftKeyboard,
+        );
+      }),
+      if (showCursorPaint) CursorPaint(widget.id),
+      if (gFFI.ffiModel.touchMode)
+        FloatingMouse(
+          ffi: gFFI,
+        ),
+      MobileControlCenterOverlay(
+        peerId: widget.id,
+        keyboardVisible: keyboardIsVisible,
+        isLandscapeLocked: isLandscapeNow,
+        mobilePeerActions: _getMobileActionMenus(),
+        onDisconnect: () => clientClose(sessionId, gFFI),
+        onToggleOrientation: _toggleScreenOrientation,
+        onToggleKeyboard: _toggleSoftKeyboard,
+        onOpenChat: _openChatFromControlCenter,
+      ),
+    ]);
+  }
 
   Widget getBodyForMobile() {
     return Container(

@@ -12,11 +12,18 @@ import 'package:flutter_hbb/models/peer_model.dart';
 
 import '../../common.dart';
 import '../../common/widgets/peer_tab_page.dart';
+import '../../common/widgets/peers_view.dart';
 import '../../common/widgets/autocomplete.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import '../widgets/mobile_peer_search.dart';
+import '../widgets/mobile_peers_body.dart';
+import '../widgets/mobile_peers_toolbar.dart';
+import '../widgets/mobile_remote_id_sheet.dart';
+import '../widgets/mobile_uu_theme.dart';
 import 'home_page.dart';
+import 'scan_page.dart';
 
 /// Connection page for connecting to a remote peer.
 class ConnectionPage extends StatefulWidget implements PageShape {
@@ -43,6 +50,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
 
   final FocusNode _idFocusNode = FocusNode();
   final TextEditingController _idEditingController = TextEditingController();
+  final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+  String _searchQuery = '';
 
   final AllPeersLoader _allPeersLoader = AllPeersLoader();
 
@@ -64,6 +74,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
     super.initState();
     _allPeersLoader.init(setState);
     _idFocusNode.addListener(onFocusChanged);
+    _searchFocusNode.addListener(_onSearchFocusChanged);
     if (_idController.text.isEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         final lastRemoteId = await bind.mainGetLastRemoteId();
@@ -80,6 +91,13 @@ class _ConnectionPageState extends State<ConnectionPage> {
   @override
   Widget build(BuildContext context) {
     Provider.of<FfiModel>(context);
+    if (isWebDesktop) {
+      return _buildWebDesktopLayout();
+    }
+    return _buildMobileUULayout(context);
+  }
+
+  Widget _buildWebDesktopLayout() {
     return CustomScrollView(
       slivers: [
         SliverList(
@@ -94,6 +112,131 @@ class _ConnectionPageState extends State<ConnectionPage> {
         )
       ],
     ).marginOnly(top: 2, left: 10, right: 10);
+  }
+
+  Widget _buildMobileUULayout(BuildContext context) {
+    final title = mobileLocaleText(
+      context,
+      en: 'Devices',
+      zh: '可控设备',
+      localeOverride: localeName,
+    );
+    final remoteAssistLabel = mobileLocaleText(
+      context,
+      en: 'Remote ID',
+      zh: 'ID 连接',
+      localeOverride: localeName,
+    );
+    final searchHint = mobileLocaleText(
+      context,
+      en: 'Search devices or enter remote ID',
+      zh: '搜索设备名称、备注或输入远程 ID',
+      localeOverride: localeName,
+    );
+
+    return SafeArea(
+      bottom: false,
+      child: Center(
+        child: Container(
+          constraints: kMobilePageConstraints,
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              MobileConnectionHeader(
+                title: title,
+                remoteIdLabel: remoteAssistLabel,
+                showScanButton: !isWeb && !bind.isDisableSettings(),
+                onOpenRemoteId: _openRemoteIdSheet,
+                onOpenScan: _openScanPage,
+              ),
+              if (!bind.isCustomClient() && !isIOS)
+                Obx(
+                  () => MobileUpdateNoticeBanner(
+                    updateUrl: stateGlobal.updateUrl.value,
+                  ),
+                ),
+              const SizedBox(height: 12),
+              MobileUUSearchBar(
+                controller: _searchController,
+                focusNode: _searchFocusNode,
+                hintText: searchHint,
+                hasText: _searchQuery.isNotEmpty,
+                onChanged: _onSearchChanged,
+                onSubmitted: _onSearchSubmitted,
+                onClear: _clearSearch,
+              ),
+              Expanded(
+                child: MobilePeersBody(
+                  searchQuery: _searchQuery,
+                  allPeersLoader: _allPeersLoader,
+                  onClearSearch: _clearSearch,
+                  onOpenRemoteIdSheet: _openRemoteIdSheet,
+                  onDirectConnectId: _connectDirectId,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _onSearchFocusChanged() {
+    if (_searchFocusNode.hasFocus && _allPeersLoader.needLoad) {
+      _allPeersLoader.getAllPeers();
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _onSearchChanged(String value) {
+    setState(() => _searchQuery = value);
+    peerSearchText.value = value;
+  }
+
+  void _clearSearch() {
+    _searchController.clear();
+    _searchFocusNode.unfocus();
+    setState(() => _searchQuery = '');
+    peerSearchText.value = '';
+  }
+
+  void _onSearchSubmitted(String value) {
+    if (looksLikeMobileRemoteId(value)) {
+      _connectDirectId(normalizeMobileRemoteId(value));
+    }
+  }
+
+  void _connectDirectId(
+    String id, {
+    bool isFileTransfer = false,
+    bool isTerminal = false,
+  }) {
+    final clean = normalizeMobileRemoteId(id);
+    if (clean.isEmpty) return;
+    _idController.id = clean;
+    connect(
+      context,
+      clean,
+      isFileTransfer: isFileTransfer,
+      isTerminal: isTerminal,
+    );
+  }
+
+  void _openRemoteIdSheet() {
+    showMobileRemoteIdSheet(
+      context: context,
+      idController: _idController,
+      allPeersLoader: _allPeersLoader,
+      onConnect: _connectDirectId,
+      onScanQr: (!isWeb && !bind.isDisableSettings()) ? _openScanPage : null,
+    );
+  }
+
+  void _openScanPage() {
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => ScanPage()),
+    );
   }
 
   /// Callback for the connect button.
@@ -364,9 +507,12 @@ class _ConnectionPageState extends State<ConnectionPage> {
     _uniLinksSubscription?.cancel();
     _idController.dispose();
     _idFocusNode.removeListener(onFocusChanged);
+    _searchFocusNode.removeListener(_onSearchFocusChanged);
     _allPeersLoader.clear();
     _idFocusNode.dispose();
     _idEditingController.dispose();
+    _searchController.dispose();
+    _searchFocusNode.dispose();
     if (Get.isRegistered<IDTextEditingController>()) {
       Get.delete<IDTextEditingController>();
     }
