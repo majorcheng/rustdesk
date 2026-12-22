@@ -62,6 +62,10 @@ endfunction()
 # Flutter library and tool build rules.
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
+# Disable Windows Impeller by default across both runner and desktop_multi_window
+# sub-windows (both link flutter_wrapper_app).
+target_compile_options(flutter_wrapper_app PRIVATE
+  "/FI${CMAKE_CURRENT_SOURCE_DIR}/disable_impeller_shim.h")
 
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")

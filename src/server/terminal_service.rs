@@ -9,7 +9,7 @@ use std::{
     io::{Read, Write},
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
@@ -92,6 +92,8 @@ lazy_static::lazy_static! {
     static ref TERMINAL_TASKS: Arc<Mutex<Vec<Box<dyn Child + Send + Sync>>>> = Arc::new(Mutex::new(Vec::new()));
 }
 
+static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Service metadata that is sent to clients
 #[derive(Clone, Debug)]
 pub struct ServiceMetadata {
@@ -158,12 +160,12 @@ pub fn is_service_specified_user(service_id: &str) -> Option<bool> {
     get_service(service_id).map(|s| s.lock().unwrap().is_specified_user)
 }
 
-/// Get or create a persistent terminal service
+/// Get or create a persistent terminal service and claim its active runner token.
 fn get_or_create_service(
     service_id: String,
     is_persistent: bool,
     is_specified_user: bool,
-) -> Result<Arc<Mutex<PersistentTerminalService>>> {
+) -> Result<(Arc<Mutex<PersistentTerminalService>>, u64)> {
     let mut services = TERMINAL_SERVICES.lock().unwrap();
 
     // Check service limit
@@ -190,12 +192,53 @@ fn get_or_create_service(
         })
         .clone();
 
+    let runner_id = NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut svc = service.lock().unwrap();
+        svc.reset_status(is_persistent);
+        svc.active_runner_id = runner_id;
+    }
+
+    drop(services);
+
     // Ensure cleanup task is running
     ensure_cleanup_task();
 
-    service.lock().unwrap().reset_status(is_persistent);
+    Ok((service, runner_id))
+}
 
-    Ok(service)
+fn is_active_runner(service_id: &str, runner_id: u64) -> bool {
+    runner_id != 0
+        && get_service(service_id)
+            .map(|service| service.lock().unwrap().active_runner_id == runner_id)
+            .unwrap_or(false)
+}
+
+/// Remove a non-persistent service only if `runner_id` is still its active owner.
+fn remove_service_if_owned(service_id: &str, runner_id: u64) {
+    if runner_id == 0 {
+        return;
+    }
+    let removed = {
+        let mut services = TERMINAL_SERVICES.lock().unwrap();
+        let should_remove = services.get(service_id).map_or(false, |service| {
+            let svc = service.lock().unwrap();
+            !svc.is_persistent && svc.active_runner_id == runner_id
+        });
+        if should_remove {
+            services.remove(service_id)
+        } else {
+            None
+        }
+    };
+    if let Some(service) = removed {
+        log::info!("Removed service: {}", service_id);
+        let sessions = service.lock().unwrap().sessions.clone();
+        for (_, session) in sessions.iter() {
+            let mut session = session.lock().unwrap();
+            session.stop();
+        }
+    }
 }
 
 /// Remove a service from the global registry
@@ -390,22 +433,47 @@ pub fn new(
     is_persistent: bool,
     user_token: Option<UserToken>,
 ) -> GenericService {
-    // Create the service with initial persistence setting
-    allow_err!(get_or_create_service(
+    // Create the service with initial persistence setting and claim active runner ownership.
+    let runner_id = match get_or_create_service(
         service_id.clone(),
         is_persistent,
-        user_token.is_some()
-    ));
+        user_token.is_some(),
+    ) {
+        Ok((_, id)) => id,
+        Err(err) => {
+            log::error!(
+                "Failed to get or create terminal service {}: {}",
+                service_id,
+                err
+            );
+            0
+        }
+    };
     let svc = TerminalService {
         sp: GenericService::new(service_id.clone(), false),
         user_token,
     };
-    GenericService::run(&svc.clone(), move |sp| run(sp, service_id.clone()));
+    GenericService::run(&svc.clone(), move |sp| {
+        run(sp, service_id.clone(), runner_id)
+    });
     svc.sp
 }
 
-fn run(sp: TerminalService, service_id: String) -> ResultType<()> {
+fn run(sp: TerminalService, service_id: String, runner_id: u64) -> ResultType<()> {
     while sp.ok() {
+        if !is_active_runner(&service_id, runner_id) {
+            log::info!(
+                "Terminal service {} runner {} superseded; idling until connection closes",
+                service_id,
+                runner_id
+            );
+            // Wait for our own connection to drop so GenericService::run does not
+            // re-enter this callback and touch the newer connection's service.
+            while sp.ok() {
+                thread::sleep(Duration::from_millis(100));
+            }
+            return Ok(());
+        }
         let responses = TerminalServiceProxy::new(service_id.clone(), None, sp.user_token.clone())
             .read_outputs();
         for response in responses {
@@ -417,13 +485,8 @@ fn run(sp: TerminalService, service_id: String) -> ResultType<()> {
         thread::sleep(Duration::from_millis(30)); // Read at ~33fps for responsive terminal
     }
 
-    // Clean up non-persistent service when loop exits
-    if let Some(service) = get_service(&service_id) {
-        let should_remove = !service.lock().unwrap().is_persistent;
-        if should_remove {
-            remove_service(&service_id);
-        }
-    }
+    // Clean up non-persistent service only if this runner still owns it.
+    remove_service_if_owned(&service_id, runner_id);
 
     Ok(())
 }
@@ -897,6 +960,7 @@ pub struct PersistentTerminalService {
     pub is_persistent: bool,
     needs_session_sync: bool,
     is_specified_user: bool,
+    active_runner_id: u64,
 }
 
 impl PersistentTerminalService {
@@ -909,6 +973,7 @@ impl PersistentTerminalService {
             is_persistent,
             needs_session_sync: false,
             is_specified_user,
+            active_runner_id: 0,
         }
     }
 
@@ -2087,7 +2152,10 @@ impl TerminalServiceProxy {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputBuffer, Utf8ChunkAccumulator, MAX_BUFFER_LINES};
+    use super::{
+        generate_service_id, get_or_create_service, get_service, is_active_runner, remove_service,
+        remove_service_if_owned, OutputBuffer, Utf8ChunkAccumulator, MAX_BUFFER_LINES,
+    };
 
     #[test]
     fn utf8_chunk_accumulator_buffers_leading_split_multibyte_output() {
@@ -2144,5 +2212,35 @@ mod tests {
 
         assert!(buffer.get_recent(usize::MAX).len() <= super::MAX_OUTPUT_BUFFER_SIZE);
         assert_eq!(buffer.get_recent(4), b"TAIL");
+    }
+
+    #[test]
+    fn reconnecting_same_service_id_supersedes_old_runner_and_blocks_stale_removal() {
+        let service_id = generate_service_id();
+        let (_, runner1) = get_or_create_service(service_id.clone(), false, false).unwrap();
+        assert!(is_active_runner(&service_id, runner1));
+
+        let (_, runner2) = get_or_create_service(service_id.clone(), false, false).unwrap();
+        assert_ne!(runner1, runner2);
+        assert!(!is_active_runner(&service_id, runner1));
+        assert!(is_active_runner(&service_id, runner2));
+
+        // Stale runner exiting must not remove the service now owned by runner2.
+        remove_service_if_owned(&service_id, runner1);
+        assert!(get_service(&service_id).is_some());
+
+        // Active runner exiting removes a non-persistent service.
+        remove_service_if_owned(&service_id, runner2);
+        assert!(get_service(&service_id).is_none());
+    }
+
+    #[test]
+    fn remove_service_if_owned_preserves_persistent_service() {
+        let service_id = generate_service_id();
+        let (_, runner) = get_or_create_service(service_id.clone(), true, false).unwrap();
+        remove_service_if_owned(&service_id, runner);
+        assert!(get_service(&service_id).is_some());
+        remove_service(&service_id);
+        assert!(get_service(&service_id).is_none());
     }
 }
