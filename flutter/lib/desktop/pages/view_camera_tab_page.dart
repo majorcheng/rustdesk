@@ -47,8 +47,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
   static const IconData unselectedIcon = Icons.desktop_windows_outlined;
 
   String? peerId;
-  bool _isScreenRectSet = false;
-  int? _display;
 
   var connectionMap = RxList<Widget>.empty(growable: true);
 
@@ -60,8 +58,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
     final display = params['display'];
     final displays = params['displays'];
     final screenRect = parseParamScreenRect(params);
-    _isScreenRectSet = screenRect != null;
-    _display = display as int?;
     tryMoveToScreenAndSetFullscreen(screenRect);
     if (peerId != null) {
       ConnectionTypeState.init(peerId!);
@@ -114,19 +110,6 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
   @override
   void initState() {
     super.initState();
-
-    if (!_isScreenRectSet) {
-      Future.delayed(Duration.zero, () {
-        restoreWindowPosition(
-          WindowType.ViewCamera,
-          windowId: windowId(),
-          peerId: tabController.state.value.tabs.isEmpty
-              ? null
-              : tabController.state.value.tabs[0].key,
-          display: _display,
-        );
-      });
-    }
   }
 
   @override
@@ -327,6 +310,10 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
 
   void onRemoveId(String id) async {
     if (tabController.state.value.tabs.isEmpty) {
+      if (!await WindowController.fromWindowId(windowId()).isHidden()) {
+        await saveWindowPosition(WindowType.ViewCamera,
+            windowId: windowId(), flush: true, peerIds: [id]);
+      }
       // Keep calling until the window status is hidden.
       //
       // Workaround for Windows:
@@ -365,6 +352,9 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
       }
     }
     if (connLength <= 1) {
+      final peerIds = tabController.state.value.tabs.map((e) => e.key).toList();
+      await saveWindowPosition(WindowType.ViewCamera,
+          windowId: windowId(), flush: true, peerIds: peerIds);
       tabController.clear();
       return true;
     } else {
@@ -376,6 +366,10 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
         res = await closeConfirmDialog();
       }
       if (res) {
+        final peerIds =
+            tabController.state.value.tabs.map((e) => e.key).toList();
+        await saveWindowPosition(WindowType.ViewCamera,
+            windowId: windowId(), flush: true, peerIds: peerIds);
         tabController.clear();
       }
       return res;

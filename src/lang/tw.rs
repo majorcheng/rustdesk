@@ -842,5 +842,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("TCP only", "僅 TCP"),
         ("Relay QUIC pin", "中繼 QUIC pin"),
         ("relay-quic-pin-invalid", "pin 需為 sha256: 前綴加憑證 SHA-256 的 base64。"),
+        ("Start remote window maximized", "預設最大化遠端視窗"),
     ].iter().cloned().collect();
 }

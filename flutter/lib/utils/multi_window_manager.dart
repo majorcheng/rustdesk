@@ -200,7 +200,9 @@ class RustDeskMultiWindowManager {
       if (_inactiveWindows.isNotEmpty) {
         for (final windowId in windows) {
           if (_inactiveWindows.contains(windowId)) {
-            if (screenRect == null) {
+            if (screenRect == null &&
+                methodName != kWindowEventNewRemoteDesktop &&
+                methodName != kWindowEventNewViewCamera) {
               await restoreWindowPosition(type,
                   windowId: windowId, peerId: remoteId);
             }

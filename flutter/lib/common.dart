@@ -1777,12 +1777,13 @@ String get windowFramePrefix =>
 typedef WindowKey = ({WindowType type, int? windowId});
 
 LastWindowPosition? _lastWindowPosition = null;
+int _restoringWindowMaximizeCount = 0;
 final Debouncer _saveWindowDebounce = Debouncer(delay: Duration(seconds: 1));
 
 /// Save window position and size on exit
 /// Note that windowId must be provided if it's subwindow
 Future<void> saveWindowPosition(WindowType type,
-    {int? windowId, bool? flush}) async {
+    {int? windowId, bool? flush, List<String>? peerIds}) async {
   if (type != WindowType.Main && windowId == null) {
     debugPrint(
         "Error: windowId cannot be null when saving positions for sub window");
@@ -1843,6 +1844,18 @@ Future<void> saveWindowPosition(WindowType type,
       }
       break;
   }
+  if (_restoringWindowMaximizeCount > 0 && !isMaximized && !(flush ?? false)) {
+    return;
+  }
+  if (isDesktop &&
+      type != WindowType.Main &&
+      !isFullscreen &&
+      !isMaximized &&
+      sz != null &&
+      (sz!.width < 200 || sz!.height < 150)) {
+    debugPrint("Invalid size: $sz, ignore saving position");
+    return;
+  }
   if (isWindows && position != null) {
     const kMinOffset = -10000;
     const kMaxOffset = 10000;
@@ -1864,20 +1877,24 @@ Future<void> saveWindowPosition(WindowType type,
       (_lastWindowPosition == null) || !pos.equals(_lastWindowPosition!);
   final bool isPreviousNewWindowPositionPending = _saveWindowDebounce.isRunning;
 
-  if (haveNewWindowPosition || isPreviousNewWindowPositionPending) {
+  if (haveNewWindowPosition ||
+      isPreviousNewWindowPositionPending ||
+      (flush ?? false)) {
     _lastWindowPosition = pos;
 
     if (flush ?? false) {
       // If a previous update is pending, replace it.
       _saveWindowDebounce.cancel();
-      await _saveWindowPositionActual(key);
+      await _saveWindowPositionActual(key, peerIds: peerIds);
     } else if (haveNewWindowPosition) {
-      _saveWindowDebounce.call(() => _saveWindowPositionActual(key));
+      _saveWindowDebounce
+          .call(() => _saveWindowPositionActual(key, peerIds: peerIds));
     }
   }
 }
 
-Future<void> _saveWindowPositionActual(WindowKey key) async {
+Future<void> _saveWindowPositionActual(WindowKey key,
+    {List<String>? peerIds}) async {
   LastWindowPosition? pos = _lastWindowPosition;
 
   if (pos != null) {
@@ -1891,15 +1908,25 @@ Future<void> _saveWindowPositionActual(WindowKey key) async {
             key.type == WindowType.ViewCamera) &&
         key.windowId != null) {
       await _saveSessionWindowPosition(key.type, key.windowId!,
-          pos.isMaximized ?? false, pos.isFullscreen ?? false, pos);
+          pos.isMaximized ?? false, pos.isFullscreen ?? false, pos,
+          peerIds: peerIds);
     }
   }
 }
 
 Future _saveSessionWindowPosition(WindowType windowType, int windowId,
-    bool isMaximized, bool isFullscreen, LastWindowPosition pos) async {
-  final remoteList = await DesktopMultiWindow.invokeMethod(
-      windowId, kWindowEventGetRemoteList, null);
+    bool isMaximized, bool isFullscreen, LastWindowPosition pos,
+    {List<String>? peerIds}) async {
+  final Iterable<String> targetPeers;
+  if (peerIds != null) {
+    targetPeers = peerIds;
+  } else {
+    final remoteList = await DesktopMultiWindow.invokeMethod(
+        windowId, kWindowEventGetRemoteList, null);
+    targetPeers = remoteList == null
+        ? const <String>[]
+        : remoteList.toString().split(',');
+  }
   getPeerPos(String peerId) {
     if (isMaximized || isFullscreen) {
       final peerPos = bind.mainGetPeerFlutterOptionSync(
@@ -1918,19 +1945,36 @@ Future _saveSessionWindowPosition(WindowType windowType, int windowId,
     }
   }
 
-  if (remoteList != null) {
-    for (final peerId in remoteList.split(',')) {
-      bind.mainSetPeerFlutterOptionSync(
-          id: peerId,
-          k: windowFramePrefix + windowType.name,
-          v: getPeerPos(peerId));
+  for (final peerId in targetPeers) {
+    if (peerId.isEmpty) {
+      continue;
     }
+    bind.mainSetPeerFlutterOptionSync(
+        id: peerId,
+        k: windowFramePrefix + windowType.name,
+        v: getPeerPos(peerId));
   }
 }
 
-Future<Size> _adjustRestoreMainWindowSize(double? width, double? height) async {
-  const double minWidth = 1;
-  const double minHeight = 1;
+Future<List<window_size.Screen>> _getScreenListSafe() async {
+  try {
+    return await window_size.getScreenList();
+  } catch (e) {
+    debugPrint('Failed to get screen list: $e');
+    return const [];
+  }
+}
+
+Future<Size> _adjustRestoreMainWindowSize(double? width, double? height,
+    {WindowType? type}) async {
+  final double minWidth =
+      ((isDesktop || isWebDesktop) && type != null && type != WindowType.Main)
+          ? 200
+          : 1;
+  final double minHeight =
+      ((isDesktop || isWebDesktop) && type != null && type != WindowType.Main)
+          ? 150
+          : 1;
   const double maxWidth = 6480;
   const double maxHeight = 6480;
 
@@ -1980,7 +2024,7 @@ Future<Offset?> _adjustRestoreMainWindowOffset(
   }
 
   if (isDesktop || isWebDesktop) {
-    final screens = await window_size.getScreenList();
+    final screens = await _getScreenListSafe();
     if (screens.isNotEmpty) {
       var windowRect = Rect.fromLTWH(left, top, width, height);
       if (yFromPrimaryTop) {
@@ -2057,26 +2101,34 @@ Future<bool> restoreWindowPosition(WindowType type,
   }
   pos ??= bind.getLocalFlutterOption(k: windowFramePrefix + type.name);
 
+  final bool forceStartMaximized = type == WindowType.RemoteDesktop &&
+      bind.mainGetLocalOption(key: kOptionStartRemoteWindowMaximized) == 'Y';
   var lpos = LastWindowPosition.loadFromString(pos);
   if (lpos == null) {
-    debugPrint("No window position saved, trying to center the window.");
-    switch (type) {
-      case WindowType.Main:
-        // Center the main window only if no position is saved (on first run).
-        if (isWindows || isLinux) {
-          await windowManager.center();
-        }
-        // For MacOS, the window is already centered by default.
-        // See https://github.com/rustdesk/rustdesk/blob/9b9276e7524523d7f667fefcd0694d981443df0e/flutter/macos/Runner/Base.lproj/MainMenu.xib#L333
-        // If `<windowPositionMask>` in `<window>` is not set, the window will be centered.
-        break;
-      default:
-        // No need to change the position of a sub window if no position is saved,
-        // since the default position is already centered.
-        // https://github.com/rustdesk/rustdesk/blob/317639169359936f7f9f85ef445ec9774218772d/flutter/lib/utils/multi_window_manager.dart#L163
-        break;
+    if (forceStartMaximized) {
+      lpos = LastWindowPosition(null, null, null, null, true, false);
+    } else {
+      debugPrint("No window position saved, trying to center the window.");
+      switch (type) {
+        case WindowType.Main:
+          // Center the main window only if no position is saved (on first run).
+          if (isWindows || isLinux) {
+            await windowManager.center();
+          }
+          // For MacOS, the window is already centered by default.
+          // See https://github.com/rustdesk/rustdesk/blob/9b9276e7524523d7f667fefcd0694d981443df0e/flutter/macos/Runner/Base.lproj/MainMenu.xib#L333
+          // If `<windowPositionMask>` in `<window>` is not set, the window will be centered.
+          break;
+        default:
+          // No need to change the position of a sub window if no position is saved,
+          // since the default position is already centered.
+          // https://github.com/rustdesk/rustdesk/blob/317639169359936f7f9f85ef445ec9774218772d/flutter/lib/utils/multi_window_manager.dart#L163
+          break;
+      }
+      return true;
     }
-    return true;
+  } else if (forceStartMaximized && lpos.isFullscreen != true) {
+    lpos.isMaximized = true;
   }
   if (type == WindowType.RemoteDesktop || type == WindowType.ViewCamera) {
     if (!isRemotePeerPos && windowId != null) {
@@ -2097,8 +2149,9 @@ Future<bool> restoreWindowPosition(WindowType type,
     }
   }
 
-  final size = await _adjustRestoreMainWindowSize(lpos.width, lpos.height);
-  final offsetLeftTop = await _adjustRestoreMainWindowOffset(
+  var size = await _adjustRestoreMainWindowSize(lpos.width, lpos.height,
+      type: type);
+  var offsetLeftTop = await _adjustRestoreMainWindowOffset(
     lpos.offsetWidth,
     lpos.offsetHeight,
     size.width,
@@ -2107,6 +2160,38 @@ Future<bool> restoreWindowPosition(WindowType type,
     // (NSScreen.screens[0]); sub windows use desktop_multi_window instead.
     yFromPrimaryTop: isMacOS && type == WindowType.Main,
   );
+  if (type != WindowType.Main &&
+      lpos.isMaximized == true &&
+      lpos.isFullscreen != true &&
+      (isDesktop || isWebDesktop)) {
+    final screens = await _getScreenListSafe();
+    if (screens.isNotEmpty) {
+      var targetScreen = screens.first;
+      if (offsetLeftTop != null) {
+        final rect = Rect.fromLTWH(
+            offsetLeftTop.dx, offsetLeftTop.dy, size.width, size.height);
+        for (final screen in screens) {
+          final inter = screen.visibleFrame.intersect(rect);
+          if (inter.width >= 10.0 && inter.height >= 10.0) {
+            targetScreen = screen;
+            break;
+          }
+        }
+      }
+      final vf = targetScreen.visibleFrame;
+      if (vf.width > 0 &&
+          vf.height > 0 &&
+          (size.width >= vf.width - 20 || size.height >= vf.height - 20)) {
+        final clampedW = 1280.0 < vf.width * 0.8 ? 1280.0 : vf.width * 0.8;
+        final clampedH = 720.0 < vf.height * 0.8 ? 720.0 : vf.height * 0.8;
+        size = Size(clampedW, clampedH);
+        offsetLeftTop = Offset(
+          vf.left + (vf.width - size.width) / 2,
+          vf.top + (vf.height - size.height) / 2,
+        );
+      }
+    }
+  }
   debugPrint(
       "restore lpos: ${size.width}/${size.height}, offset:${offsetLeftTop?.dx}/${offsetLeftTop?.dy}, isMaximized: ${lpos.isMaximized}, isFullscreen: ${lpos.isFullscreen}");
 
@@ -2177,10 +2262,33 @@ Future<bool> restoreWindowPosition(WindowType type,
           }
         });
       } else if (lpos.isMaximized == true) {
-        await restoreFrame();
+        _restoringWindowMaximizeCount++;
+        try {
+          if (!await wc.isMaximized()) {
+            await restoreFrame();
+          }
+        } catch (_) {
+          if (_restoringWindowMaximizeCount > 0) {
+            _restoringWindowMaximizeCount--;
+          }
+          rethrow;
+        }
         // An duration is needed to avoid the window being restored after maximized.
         Future.delayed(Duration(milliseconds: 300), () async {
-          await wc.maximize();
+          try {
+            if (!await wc.isMaximized()) {
+              await wc.maximize();
+            }
+            if (kWindowId == windowId) {
+              stateGlobal.setMaximized(true);
+            }
+          } finally {
+            Future.delayed(Duration(milliseconds: 200), () {
+              if (_restoringWindowMaximizeCount > 0) {
+                _restoringWindowMaximizeCount--;
+              }
+            });
+          }
         });
       } else {
         await restoreFrame();

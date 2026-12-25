@@ -842,5 +842,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("TCP only", ""),
         ("Relay QUIC pin", ""),
         ("relay-quic-pin-invalid", ""),
+        ("Start remote window maximized", ""),
     ].iter().cloned().collect();
 }

@@ -243,6 +243,8 @@ List<(String, String)> otherDefaultSettings() {
         'Use all my displays for the remote session',
         kKeyUseAllMyDisplaysForTheRemoteSession
       ),
+    if (isDesktop)
+      ('Start remote window maximized', kOptionStartRemoteWindowMaximized),
     ('Keep terminal sessions on disconnect', kOptionTerminalPersistent),
     (
       'Allow terminal apps to copy to clipboard',
@@ -254,13 +256,20 @@ List<(String, String)> otherDefaultSettings() {
 }
 
 String getOtherDefaultSettingOption(String key) {
-  if (key == kOptionAllowTerminalClipboardWrite) {
+  if (key == kOptionAllowTerminalClipboardWrite ||
+      key == kOptionStartRemoteWindowMaximized) {
     return bind.mainGetLocalOption(key: key);
   }
   return bind.mainGetUserDefaultOption(key: key);
 }
 
 Future<void> setOtherDefaultSettingOption(String key, String value) {
+  if (key == kOptionStartRemoteWindowMaximized) {
+    return bind.mainSetLocalOption(
+      key: key,
+      value: value == 'Y' ? 'Y' : '',
+    );
+  }
   if (key == kOptionAllowTerminalClipboardWrite) {
     return bind.mainSetLocalOption(
       key: key,
@@ -274,7 +283,9 @@ Future<void> setOtherDefaultSettingOption(String key, String value) {
 
 bool isOtherDefaultSettingReadOnly(String key) =>
     isOptionFixed(key) ||
-    (key == kOptionAllowTerminalClipboardWrite && bind.isDisableSettings());
+    ((key == kOptionAllowTerminalClipboardWrite ||
+            key == kOptionStartRemoteWindowMaximized) &&
+        bind.isDisableSettings());
 
 class TrackpadSpeedWidget extends StatefulWidget {
   final SimpleWrapper<int> value;

@@ -3474,17 +3474,17 @@ impl LoginConfigHandler {
             }
             .into();
         } else {
-            let is_set = self
+            let is_set = config
                 .options
                 .get(&name)
                 .map(|o| !o.is_empty())
                 .unwrap_or(false);
             if is_set {
-                self.config.options.remove(&name);
+                config.options.remove(&name);
             } else {
-                self.config.options.insert(name, "Y".to_owned());
+                config.options.insert(name, "Y".to_owned());
             }
-            self.config.store(&self.id);
+            self.save_config(config);
             return None;
         }
 
@@ -6323,5 +6323,47 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[test]
+    fn test_toggle_option_preserves_disk_ui_flutter() {
+        crate::trusted_devices::tests::initialize_config();
+        let peer_id = format!("__test_toggle_ui_flutter_{}__", uuid::Uuid::new_v4());
+        let path = hbb_common::config::Config::path(format!("peers/{peer_id}.toml"));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path);
+
+        let initial = PeerConfig::default();
+        initial.store(&peer_id);
+
+        let mut handler = LoginConfigHandler {
+            id: peer_id.clone(),
+            config: initial,
+            ..Default::default()
+        };
+
+        let expected = "{\"isMaximized\":true}".to_owned();
+        let mut on_disk = PeerConfig::load(&peer_id);
+        on_disk
+            .ui_flutter
+            .insert("wm_RemoteDesktop".to_owned(), expected.clone());
+        on_disk.store(&peer_id);
+
+        handler.toggle_option("collapse_toolbar".to_owned());
+
+        let reloaded = PeerConfig::load(&peer_id);
+        assert_eq!(
+            reloaded.ui_flutter.get("wm_RemoteDesktop"),
+            Some(&expected)
+        );
+        assert_eq!(
+            reloaded.options.get("collapse_toolbar"),
+            Some(&"Y".to_owned())
+        );
     }
 }
