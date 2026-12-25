@@ -54,7 +54,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Deepest queue of messages waiting for the bulk stream to drain. The peer asks for one
 /// file chunk at a time, so a queue this deep only appears if something stops draining it.
-const OUT_QUEUE: usize = 16;
+const OUT_QUEUE: usize = 64;
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What the pump hands back to the session loop.
@@ -172,14 +172,24 @@ async fn run(
     let _ = back.send(Event::Closed);
 }
 
-/// Whether a session message belongs on the bulk connection.
-pub(crate) fn is_clipboard(msg: &Message) -> bool {
-    matches!(
-        &msg.union,
-        Some(message::Union::Clipboard(_))
-            | Some(message::Union::MultiClipboards(_))
-            | Some(message::Union::Cliprdr(_))
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Session,
+    LossyBulk,
+    LosslessBulk,
+}
+
+/// How a session message should be queued on the bulk connection, if one is open.
+pub(crate) fn classify(msg: &Message) -> Route {
+    match &msg.union {
+        Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => {
+            Route::LossyBulk
+        }
+        Some(message::Union::Cliprdr(_)) | Some(message::Union::FileResponse(_)) => {
+            Route::LosslessBulk
+        }
+        _ => Route::Session,
+    }
 }
 
 async fn exchange_hello(stream: &mut Stream) -> ResultType<()> {
@@ -290,5 +300,59 @@ impl base::fs::MsgSender for Out<'_> {
             Some(sink) => sink.enqueue(msg).await,
             None => self.stream.send(msg).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base::message_proto::{Clipboard, Cliprdr, FileAction, FileResponse, MouseEvent};
+
+    #[test]
+    fn classify_routes_messages_by_loss_tolerance() {
+        let mut msg = Message::new();
+        msg.set_clipboard(Clipboard::new());
+        assert_eq!(classify(&msg), Route::LossyBulk);
+
+        let mut msg = Message::new();
+        msg.set_cliprdr(Cliprdr::new());
+        assert_eq!(classify(&msg), Route::LosslessBulk);
+
+        let mut msg = Message::new();
+        msg.set_file_response(FileResponse::new());
+        assert_eq!(classify(&msg), Route::LosslessBulk);
+
+        let mut msg = Message::new();
+        msg.set_mouse_event(MouseEvent::new());
+        assert_eq!(classify(&msg), Route::Session);
+
+        let mut msg = Message::new();
+        msg.set_file_action(FileAction::new());
+        assert_eq!(classify(&msg), Route::Session);
+    }
+
+    #[hbb_common::tokio::test]
+    async fn enqueue_delivers_losslessly_and_errors_when_closed() {
+        let (tx, mut rx) = hbb_common::tokio::sync::mpsc::channel(1);
+        let (alive, _gone) = hbb_common::tokio::sync::watch::channel(false);
+        let sink = Sink { tx, _alive: alive };
+
+        let mut first = Message::new();
+        first.set_file_response(FileResponse::new());
+        let mut second = Message::new();
+        second.set_cliprdr(Cliprdr::new());
+
+        sink.enqueue(&first).await.unwrap();
+        let recv_task = hbb_common::tokio::spawn(async move {
+            let a = rx.recv().await.unwrap();
+            let b = rx.recv().await.unwrap();
+            (a, b)
+        });
+        sink.enqueue(&second).await.unwrap();
+        let (a, b) = recv_task.await.unwrap();
+        assert!(matches!(a.union, Some(message::Union::FileResponse(_))));
+        assert!(matches!(b.union, Some(message::Union::Cliprdr(_))));
+
+        assert!(sink.enqueue(&first).await.is_err());
     }
 }

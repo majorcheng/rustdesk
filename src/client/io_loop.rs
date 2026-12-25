@@ -966,11 +966,21 @@ impl<T: InvokeUiSession> Remote<T> {
     /// is only queued, never written here, since a transfer that had to wait for flow control
     /// would stop this loop from reading video and input.
     async fn send_msg(&mut self, peer: &mut Stream, msg: &Message) -> hbb_common::ResultType<()> {
-        if crate::bulk_stream::is_clipboard(msg) {
-            if let Some(clip) = self.bulk_sink.as_ref() {
-                clip.send(msg);
-                return Ok(());
+        match crate::bulk_stream::classify(msg) {
+            crate::bulk_stream::Route::LossyBulk => {
+                if let Some(sink) = self.bulk_sink.as_ref() {
+                    sink.send(msg);
+                    return Ok(());
+                }
             }
+            crate::bulk_stream::Route::LosslessBulk => {
+                if let Some(sink) = self.bulk_sink.as_ref() {
+                    if sink.enqueue(msg).await.is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+            crate::bulk_stream::Route::Session => {}
         }
         peer.send(msg).await
     }
