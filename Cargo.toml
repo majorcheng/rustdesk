@@ -318,6 +318,7 @@ lto = true
 codegen-units = 1
 panic = 'abort'
 strip = true
+trim-paths = "object"
 #opt-level = 'z' # only have smaller size after strip
 rpath = true
 
